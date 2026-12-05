@@ -77,19 +77,57 @@ function walk(depName) {
 }
 for (const dep of Object.keys(apiPkg.dependencies || {})) walk(dep);
 
-// ---------- 4. 报告 ----------
-let size = 0;
-(function total(dir) {
-  for (const name of fs.readdirSync(dir)) {
-    const p = path.join(dir, name);
-    const st = fs.statSync(p);
-    if (st.isDirectory()) total(p);
-    else size += st.size;
+// ---------- 4. 网易云 API staging(双平台接入 2026-11) ----------
+// 与 api 同构:源码 + 依赖闭包,node_modules 必须作为子层(netease-api/node_modules),
+// 否则 electron-builder 的 filter.js 会把根级 node_modules 剥掉(同 api 的坑)。
+const NCM_DIR = path.join(ROOT, 'tools', 'netease-api');
+const DST_NCM = path.join(STAGE, 'netease-api');
+fs.mkdirSync(DST_NCM, { recursive: true });
+for (const name of ['app.js', 'server.js', 'main.js', 'index.js', 'generateConfig.js', 'package.json']) {
+  copyFile(path.join(NCM_DIR, name), path.join(DST_NCM, name));
+}
+for (const name of ['module', 'util', 'plugins', 'public', 'data']) {
+  copyDir(path.join(NCM_DIR, name), path.join(DST_NCM, name));
+}
+const ncmPkg = JSON.parse(fs.readFileSync(path.join(NCM_DIR, 'package.json'), 'utf8'));
+const ncmLock = JSON.parse(fs.readFileSync(path.join(NCM_DIR, 'package-lock.json'), 'utf8'));
+const ncmPkgs = ncmLock.packages || {};
+// 按 lockfile 的实际安装位置全量复制(含嵌套 node_modules/xxx/node_modules/yyy):
+// 不能只按依赖图从根走 —— readable-stream / escodegen 这类冲突版本是嵌套安装的,
+// 根目录找不到会漏包;dev 依赖在 --omit=dev 安装下不存在,fs.existsSync 过滤即可。
+let ncmCopied = 0;
+let ncmSkipped = 0;
+for (const key of Object.keys(ncmPkgs)) {
+  if (!key.startsWith('node_modules/')) continue;
+  const src = path.join(NCM_DIR, key);
+  if (!fs.existsSync(src)) {
+    ncmSkipped++;
+    continue;
   }
-})(DST_API);
-const mb = (size / 1048576).toFixed(1);
+  copyDir(src, path.join(DST_NCM, key));
+  ncmCopied++;
+}
+console.log(`[stage] netease deps: ${ncmCopied} packages copied, ${ncmSkipped} not installed (dev/optional)`);
+
+// ---------- 5. 报告 ----------
+function dirSize(dir) {
+  let size = 0;
+  (function total(d) {
+    for (const name of fs.readdirSync(d)) {
+      const p = path.join(d, name);
+      const st = fs.statSync(p);
+      if (st.isDirectory()) total(p);
+      else size += st.size;
+    }
+  })(dir);
+  return size;
+}
+const mb = (dirSize(DST_API) / 1048576).toFixed(1);
+const mbNcm = (dirSize(DST_NCM) / 1048576).toFixed(1);
 const hasDev = ['@rolldown', '@oxc-project', 'typescript'].filter((n) =>
   fs.existsSync(path.join(DST_API, 'node_modules', ...n.split('/')))
 );
-console.log(`[stage] build/staging/api ready: ${mb} MB, ${seen.size} packages` +
-  (hasDev.length ? `  WARN dev deps present: ${hasDev.join(', ')}` : '  (no dev deps)'));
+console.log(
+  `[stage] build/staging ready: api ${mb} MB / ${seen.size} packages, netease ${mbNcm} MB / ${ncmCopied} packages` +
+  (hasDev.length ? `  WARN dev deps present: ${hasDev.join(', ')}` : '  (no dev deps)')
+);

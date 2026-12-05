@@ -24,4 +24,8 @@ contextBridge.exposeInMainWorld('vmpShell', {
   dlLock: (locked) => ipcRenderer.send('dl:lock', Boolean(locked)),
   // 主进程推送「现在能不能点」→ 小窗用它控制条淡入淡出(判定与穿透均在主进程;浏览器无此 API)
   onDlHit: (cb) => { ipcRenderer.on('dl:hit', (_e, hit) => cb(Boolean(hit))); },
+  // 缓存管理(设置页):查询/清理磁盘缓存、选择缓存目录(改目录需重启生效)
+  cacheInfo: () => ipcRenderer.invoke('app:cache-info'),
+  cacheClear: () => ipcRenderer.invoke('app:cache-clear'),
+  cacheChooseDir: () => ipcRenderer.invoke('app:cache-dir-choose'),
 });

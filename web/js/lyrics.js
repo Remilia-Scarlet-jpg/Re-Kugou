@@ -2,6 +2,7 @@
  * 歌词:LRC 解析 + 渲染 + 高亮跟随 + 点击 seek。
  */
 import * as api from './api.js';
+import * as netease from './netease.js';
 import { isTransOn, needsTranslation, translateLines } from './translate.js';
 import { escapeHtml } from './utils.js';
 
@@ -161,7 +162,11 @@ export class LyricsView {
 
   /** 切歌时加载;失败静默降级为「暂无歌词」 */
   async loadFor(song) {
-    this.songHash = song?.hash || null;
+    // 切歌守卫键:酷狗用 hash,网易云用 n:<id>(其 hash 为空,不能拿空串当键)
+    const key = song
+      ? song.hash || (song.source === 'netease' && song.id != null ? `n:${song.id}` : null)
+      : null;
+    this.songHash = key;
     this.song = song || null;
     this.transError = '';
     this._lastTransToast = '';
@@ -173,9 +178,19 @@ export class LyricsView {
     this._renderLoading();
 
     let lyric = null;
-    const meta = await api.searchLyric(song);
-    if (meta) lyric = await api.getLyric(meta.id, meta.accesskey);
-    if (this.songHash !== song.hash) return; // 期间已切歌
+    if (song.source === 'netease' && song.id != null) {
+      // 网易云:lrc 原文 + tlyric 官方译文同一时间轴,拼接后由 parseLRC 的语言配对并入 trans
+      try {
+        const r = await netease.getNeteaseLyric(song.id);
+        lyric = r.lyric ? (r.tlyric ? `${r.lyric}\n${r.tlyric}` : r.lyric) : '';
+      } catch {
+        lyric = '';
+      }
+    } else {
+      const meta = await api.searchLyric(song);
+      if (meta) lyric = await api.getLyric(meta.id, meta.accesskey);
+    }
+    if (this.songHash !== key) return; // 期间已切歌
 
     // 剔除「歌名 - 歌手」这类标题重复行(与元信息行一道,不让它们堆在歌词区顶部)
     const skip = (body) => isTitleDupLine(body, song);

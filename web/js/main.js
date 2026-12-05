@@ -71,7 +71,8 @@ player.on('queuechange', () => saveQueue(player.queue, player.index));
 
 // ---------- 快捷键(输入框内不生效) ----------
 window.addEventListener('keydown', (e) => {
-  if (e.target.matches('input, textarea')) return;
+  // target 可能是 document(无 matches 方法),用可选调用兜底,避免全局 keydown 抛 TypeError
+  if (e.target?.matches?.('input, textarea')) return;
   switch (e.key) {
     case ' ':
       e.preventDefault();

@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <!-- 独立文档:不继承父页 CSP。worker-src/blob: 是 WebWallGL 解包与 shader 编译的硬依赖 -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' data: blob:; worker-src 'self' blob:; media-src 'self' data: blob:; object-src 'none'; base-uri 'self'">
+  <title>场景壁纸</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #08090b; }
+    #wp { position: fixed; inset: 0; }
+    #wp canvas { display: block; width: 100%; height: 100%; }
+    #wp .we-fallback { width: 100%; height: 100%; border: 0; }
+  </style>
+</head>
+<body>
+  <div id="wp"></div>
+  <script src="js/vendor/webwallgl.global.min.js"></script>
+  <script type="module" src="js/scene-wallpaper.js"></script>
+</body>
+</html>

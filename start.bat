@@ -12,6 +12,17 @@ if %errorlevel%==0 (
     start "KuGou API" cmd /k "cd /d %~dp0api && node app.js --platform=lite"
 )
 
+rem NetEase API (port 3002, optional second source; needs tools\netease-api installed)
+if exist "%~dp0tools\netease-api\app.js" (
+    netstat -ano | findstr ":3002 " | findstr "LISTENING" >nul
+    if %errorlevel%==1 (
+        echo Starting NetEase API ...
+        start "NetEase API" cmd /k "cd /d %~dp0tools\netease-api && set PORT=3002&& set HOST=127.0.0.1&& node app.js"
+    ) else (
+        echo [OK] NetEase API already running
+    )
+)
+
 timeout /t 2 /nobreak >nul
 
 rem Local server (static pages + play-url resolver); keep the console window for logs

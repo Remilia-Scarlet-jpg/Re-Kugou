@@ -9,7 +9,7 @@
  * 桌词小窗:setWindowOpenHandler 拦截 window.open('/desktop-lyrics.html'),
  * 覆写为无边框透明置顶 BrowserWindow;页面内 moveBy 拖动/7s 自关逻辑零改动。
  */
-const { app, BrowserWindow, Menu, dialog, ipcMain, utilityProcess, screen } = require('electron');
+const { app, BrowserWindow, Menu, dialog, ipcMain, utilityProcess, screen, session } = require('electron');
 const http = require('node:http');
 const net = require('node:net');
 const path = require('node:path');
@@ -35,8 +35,28 @@ try {
   console.log('[vmp:main] userData migrate skipped: ' + (e?.message || e));
 }
 
+// ---------- 缓存目录(设置页可改,重启生效) ----------
+// Chromium 磁盘缓存默认在 %APPDATA%\REKG\Cache;设置页把选择写进 cache-dir.json,
+// 下次启动用 disk-cache-dir 开关切过去(Chromium 只认启动参数,运行时改不了)。
+const CACHE_DIR_FILE = path.join(app.getPath('userData'), 'cache-dir.json');
+let customCacheDir = '';
+try {
+  const cfg = JSON.parse(fs.readFileSync(CACHE_DIR_FILE, 'utf8'));
+  if (cfg && typeof cfg.dir === 'string' && cfg.dir) customCacheDir = cfg.dir;
+} catch { /* 未设置过 */ }
+if (customCacheDir) {
+  try {
+    fs.mkdirSync(customCacheDir, { recursive: true });
+    app.commandLine.appendSwitch('disk-cache-dir', customCacheDir);
+  } catch (e) {
+    console.log('[vmp:main] custom cache dir unusable: ' + (e?.message || e));
+    customCacheDir = '';
+  }
+}
+
 const API_PORT = 3000;
 const WEB_PORT = 3001;
+const NETEASE_PORT = 3002; // 网易云 API(双平台接入 2026-11)
 const APP_ID = 'com.vmp.starmusic';
 
 // api 闭包经 extraResources 入包(asar 外、resources/staging/api)。from 必须是
@@ -47,9 +67,15 @@ const API_ENTRY = app.isPackaged
   ? path.join(process.resourcesPath, 'staging', 'api', 'app.js')
   : path.join(__dirname, '..', 'api', 'app.js');
 const WEB_ENTRY = path.join(__dirname, '..', 'server.js');
+// 网易云 API:打包后来自 extraResources staging/netease-api;dev 模式用项目根 tools/netease-api
+// (开发机需先在该目录 npm install,否则该服务起不来 —— 不致命,酷狗主链路不受影响)
+const NETEASE_ENTRY = app.isPackaged
+  ? path.join(process.resourcesPath, 'staging', 'netease-api', 'app.js')
+  : path.join(__dirname, '..', 'tools', 'netease-api', 'app.js');
 
 let apiProc = null;
 let serverProc = null;
+let ncmProc = null;
 let mainWindow = null;
 let quitting = false;
 
@@ -71,6 +97,28 @@ if (!app.requestSingleInstanceLock()) {
 }
 
 // ---------- 工具 ----------
+/** 当前磁盘缓存目录:自定义优先,否则 userData/Cache */
+function currentCacheDir() {
+  return customCacheDir || path.join(app.getPath('userData'), 'Cache');
+}
+
+/** 递归统计目录占用(MB,一位小数);目录不存在/文件被占用返回已统计部分 */
+function dirSizeMB(dir) {
+  let bytes = 0;
+  (function walk(p) {
+    let entries = [];
+    try { entries = fs.readdirSync(p, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      const full = path.join(p, e.name);
+      try {
+        if (e.isDirectory()) walk(full);
+        else if (e.isFile()) bytes += fs.statSync(full).size;
+      } catch { /* 清理中的文件跳过 */ }
+    }
+  })(dir);
+  return Math.round((bytes / 1048576) * 10) / 10;
+}
+
 function portBusy(port) {
   return new Promise((res) => {
     const s = net.connect({ port, host: '127.0.0.1' });
@@ -138,6 +186,18 @@ async function bootstrap() {
   serverProc = forkService(WEB_ENTRY, { PORT: String(WEB_PORT) }, 'vmp-server');
   watchChild(apiProc, '酷狗 API 服务(:3000)');
   watchChild(serverProc, '本地服务(:3001)');
+
+  // 网易云 API(第二数据源):不阻塞主窗启动,未就绪也不 fatal(酷狗主链路不受影响,
+  // 前端会提示网易云暂不可用)。端口已被占用时跳过内置 fork —— 占用者若是用户手跑的
+  // 网易云 API,双平台功能仍然可用。
+  if (await portBusy(NETEASE_PORT)) {
+    console.warn(`[vmp:main] 端口 ${NETEASE_PORT} 已被占用,跳过内置网易云 API(若占用者是网易云 API 则功能可用)`);
+  } else {
+    ncmProc = forkService(NETEASE_ENTRY, { PORT: String(NETEASE_PORT), HOST: '127.0.0.1' }, 'netease-api');
+    waitFor(NETEASE_PORT, 30000, () => !ncmProc || typeof ncmProc.exitCode === 'number').then((r) => {
+      if (!r.ok) console.warn('[vmp:main] 网易云 API 未就绪,双平台功能暂不可用:', r.err);
+    });
+  }
 
   // 注意:utilityProcess.exitCode 运行中为 undefined(实测,非文档所述 null),退出后为数字
   const okApi = await waitFor(API_PORT, 15000, () => !apiProc || typeof apiProc.exitCode === 'number');
@@ -291,6 +351,39 @@ ipcMain.handle('app:metrics', () =>
     memKB: Math.round((m.memory?.workingSetSize || 0) / 1024),
   })));
 
+// ---------- 缓存管理(设置页) ----------
+ipcMain.handle('app:cache-info', () => ({
+  ok: true,
+  dir: currentCacheDir(),
+  custom: !!customCacheDir,
+  size: dirSizeMB(currentCacheDir()),
+  version: app.getVersion(),
+}));
+ipcMain.handle('app:cache-clear', async () => {
+  const dir = currentCacheDir();
+  const before = dirSizeMB(dir);
+  try {
+    await session.defaultSession.clearCache();
+    return { ok: true, dir, before, after: dirSizeMB(dir) };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e), dir, before };
+  }
+});
+ipcMain.handle('app:cache-dir-choose', async () => {
+  const opts = { title: '选择缓存目录', properties: ['openDirectory', 'createDirectory'] };
+  try {
+    const r = mainWindow ? await dialog.showOpenDialog(mainWindow, opts) : await dialog.showOpenDialog(opts);
+    if (r.canceled || !r.filePaths?.length) return { ok: false, canceled: true };
+    const dir = r.filePaths[0];
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(CACHE_DIR_FILE, JSON.stringify({ dir }, null, 2), 'utf8');
+    customCacheDir = dir;
+    return { ok: true, dir, restart: true };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+});
+
 // ---------- 生命周期 ----------
 // 注意:注册必须在 fork 之后(bootstrap 内调用),模块顶层时 proc 还是 null
 function watchChild(p, name) {
@@ -303,5 +396,6 @@ app.on('before-quit', () => {
   quitting = true;
   try { apiProc?.kill(); } catch {}
   try { serverProc?.kill(); } catch {}
+  try { ncmProc?.kill(); } catch {}
 });
 app.on('window-all-closed', () => app.quit());

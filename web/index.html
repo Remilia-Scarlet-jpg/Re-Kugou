@@ -21,28 +21,49 @@
   <audio id="audio" crossorigin="anonymous" preload="none"></audio>
 
   <div class="app">
-    <aside class="right-drawer" id="right-drawer">
+    <aside class="right-drawer" id="right-drawer" data-tab="browse">
       <div class="drawer-head">
         <span class="drawer-title">RE:KG</span>
         <button id="drawer-close" class="chip" title="关闭">✕</button>
       </div>
       <div class="drawer-user" id="drawer-user" title="登录状态">
         <div class="drawer-user-title" id="drawer-user-title">未登录</div>
-        <div class="drawer-user-sub" id="drawer-user-sub">点击登录酷狗账号</div>
-      </div>
-      <div class="drawer-search">
-        <div class="search-type">
-          <button data-type="song" class="st-btn">歌曲</button>
-          <button data-type="album" class="st-btn active">专辑</button>
-          <button data-type="playlist" class="st-btn">歌单</button>
+        <div class="drawer-user-sub" id="drawer-user-sub">酷狗 / 网易云 任选一个平台扫码登录</div>
+        <div class="platform-login-row">
+          <button class="platform-btn" id="login-kugou-btn" data-platform="kugou">酷狗登录</button>
+          <button class="platform-btn" id="login-netease-btn" data-platform="netease">网易云登录</button>
         </div>
-        <input id="search-input" type="text" placeholder="搜索专辑…" spellcheck="false">
-        <button id="search-btn" class="btn-accent">搜索</button>
+      </div>
+      <!-- 搜索(2026-11-25 先生要求):平时收起成一个按钮,点开才展开输入行;
+           类型选择做成搜索框右侧的滑动胶囊,默认「歌曲」 -->
+      <div class="drawer-search" id="drawer-search" data-open="0">
+        <button class="search-toggle" id="search-toggle" title="展开搜索">
+          <svg class="search-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.4"/><path d="m15.8 15.8 4.4 4.4"/></svg>
+          <span id="search-toggle-label">搜索歌曲</span>
+          <span class="search-caret" aria-hidden="true">›</span>
+        </button>
+        <div class="search-body" id="search-body">
+          <div class="search-row">
+            <div class="search-field">
+              <input id="search-input" type="text" placeholder="搜索歌曲…" spellcheck="false">
+              <button id="search-btn" class="search-submit" title="搜索" aria-label="搜索">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.4"/><path d="m15.8 15.8 4.4 4.4"/></svg>
+              </button>
+            </div>
+            <div class="search-type" id="search-type" data-active="0" role="group" aria-label="搜索类型">
+              <span class="st-indicator" aria-hidden="true"></span>
+              <button data-type="song" class="st-btn active">歌曲</button>
+              <button data-type="album" class="st-btn">专辑</button>
+              <button data-type="playlist" class="st-btn">歌单</button>
+            </div>
+          </div>
+        </div>
       </div>
       <div class="drawer-tabs">
         <button class="drawer-tab-btn active" data-tab="browse">浏览</button>
         <button class="drawer-tab-btn" data-tab="queue">队列</button>
         <button class="drawer-tab-btn" data-tab="visual">视觉</button>
+        <button class="drawer-tab-btn" data-tab="settings">设置</button>
       </div>
       <div class="drawer-panes">
         <div class="drawer-pane" id="browse-pane">
@@ -59,6 +80,7 @@
           <div class="queue-view" id="queue-view"></div>
         </div>
         <div class="drawer-pane" id="visual-pane" hidden></div>
+        <div class="drawer-pane" id="settings-pane" hidden></div>
       </div>
     </aside>
 
@@ -128,16 +150,20 @@
 
   <div class="toasts" id="toasts"></div>
 
-  <!-- 扫码登录弹窗 -->
+  <!-- 扫码登录弹窗(双平台:顶部切换酷狗/网易云) -->
   <div class="login-modal" id="login-modal">
     <div class="login-box">
       <div class="login-head">
-        <span>扫码登录酷狗</span>
+        <span id="login-title">扫码登录酷狗</span>
         <button id="login-close" class="chip">✕</button>
+      </div>
+      <div class="login-platform-switch">
+        <button class="platform-pill active" id="login-tab-kugou" data-platform="kugou">酷狗</button>
+        <button class="platform-pill" id="login-tab-netease" data-platform="netease">网易云</button>
       </div>
       <img id="qr-img" class="qr-img" alt="登录二维码">
       <div class="qr-status" id="qr-status">正在获取二维码…</div>
-      <div class="login-tip">登录后展示你的 VIP 状态;VIP 歌曲可播放,音质最高 320k</div>
+      <div class="login-tip" id="login-tip">登录后展示你的 VIP 状态;VIP 歌曲可播放,音质最高 320k</div>
     </div>
   </div>
 

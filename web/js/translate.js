@@ -85,8 +85,9 @@ export function clearCached(hash) {
 export async function translateLines(song, lines) {
   const texts = (lines || []).map((t) => String(t || ''));
   if (!texts.length) return { ok: false, reason: 'empty' };
-  const hash = song?.hash;
-  const cached = getCached(hash);
+  // 缓存键与歌词视图保持一致:酷狗 hash / 网易云 n:<id>(网易云曲目 hash 恒空)
+  const key = song?.source === 'netease' && song.id != null ? `n:${song.id}` : song?.hash;
+  const cached = getCached(key);
   if (cached && cached.length >= texts.length) {
     return { ok: true, translations: cached.slice(0, texts.length), cached: true };
   }
@@ -112,9 +113,9 @@ export async function translateLines(song, lines) {
     out.push(...(r.translations || []));
   }
 
-  if (hash) {
+  if (key) {
     const s = readStore();
-    s.cache[hash] = out;
+    s.cache[key] = out;
     const keys = Object.keys(s.cache);
     while (keys.length > CACHE_MAX) delete s.cache[keys.shift()];
     writeStore(s);

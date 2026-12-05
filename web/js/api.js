@@ -3,6 +3,7 @@
  * 所有函数 async,失败抛错(由调用方转 toast)。
  */
 import { CONFIG } from './config.js';
+import * as netease from './netease.js';
 
 async function getJson(path, params = {}) {
   const qs = new URLSearchParams();
@@ -24,9 +25,10 @@ function joinArtists(authors, fallback) {
   return joined || fallback || '未知歌手';
 }
 
-/** 统一歌曲结构:{hash,name,artists,img,duration} */
+/** 统一歌曲结构:{source,hash,name,artists,img,duration};网易云曲目由 netease.js 产出 */
 function normSong(raw) {
   return {
+    source: raw.source || 'kugou',
     hash: raw.hash || '',
     name: raw.name || '未知歌曲',
     artists: raw.artists || '未知歌手',
@@ -278,13 +280,26 @@ export async function getPlaylistSongs(specialid, url = '') {
 
 /**
  * 从用户粘贴的文本解析歌单:
- * 带歌单号的酷狗链接(plist/list/ID 或 yy/special/single/ID)→ {id};
- * 其他酷狗链接(如 t1.kugou.com 短链)→ {url}(交给服务端解析);
- * 纯数字(≥6 位,视为歌单号)→ {id};识别不了 → null。
+ * - 网易云链接(music.163.com / y.music.163.com / 163cn.tv 短链)→ {neteaseId} 或 {neteaseUrl}
+ * - 带歌单号的酷狗链接(plist/list/ID 或 yy/special/single/ID)→ {id};
+ * - 其他酷狗链接(如 t1.kugou.com 短链)→ {url}(交给服务端解析);
+ * - 纯数字(≥6 位,视为歌单号)→ {id};识别不了 → null。
  */
 export function parsePlaylistInput(text) {
   const t = String(text || '').trim();
   if (!t) return null;
+  // 网易云:分享文案里常带 uct2 之类的噪声参数,只认 host + 歌单 id
+  const ne = t.match(/https?:\/\/[^\s"'<>]*(?:music\.163\.com|163cn\.tv)[^\s"'<>]*/i);
+  if (ne) {
+    const clean = ne[0].replace(/[。!?;:,、]+$/g, '');
+    const idm = clean.match(/playlist\?[^#]*?\bid=(\d+)/i) ||
+      clean.match(/playlist\/(\d+)/i) ||
+      clean.match(/[#?&]id=(\d+)/i);
+    if (idm) return { neteaseId: idm[1] };
+    // 短链(163cn.tv/xxxx):id 藏在跳转目标里,交给服务端跟一次 Location
+    if (/163cn\.tv/i.test(clean)) return { neteaseUrl: clean };
+    return null;
+  }
   const link = t.match(/https?:\/\/[^\s"'<>]*kugou\.com[^\s"'<>]*/i);
   if (link) {
     // 微信/聊天软件复制常带尾部中文标点,剥离后再拼 URL(否则服务端跳转失败)
@@ -296,6 +311,34 @@ export function parsePlaylistInput(text) {
   const idm = t.match(/\d{6,}/);
   if (idm) return { id: idm[0] };
   return null;
+}
+
+// ---------- 网易云歌单(2026-12:「我的歌单」支持网易云分享链接) ----------
+
+/** 短链解析:服务端只跟一次跳转读 Location,从中提歌单 id(见 server.js /api/netease-share) */
+export async function resolveNeteaseShortLink(url) {
+  const res = await fetch(`/api/netease-share?url=${encodeURIComponent(url)}`);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const d = await res.json();
+  if (!d.ok) throw new Error(d.error || '短链解析失败');
+  return String(d.id || '');
+}
+
+/**
+ * 网易云歌单 → {id,name,cover,creator,trackCount,songs,truncated,mode,error}
+ * payload:{neteaseId} 或 {neteaseUrl}(短链先解析);取数策略见 netease.getNeteasePlaylist。
+ * 失败统一返回 error 字段(调用方 toast),不抛异常。
+ */
+export async function getNeteasePlaylist(payload, onProgress) {
+  try {
+    let id = payload?.neteaseId || '';
+    if (!id && payload?.neteaseUrl) id = await resolveNeteaseShortLink(payload.neteaseUrl);
+    if (!id) return { error: '无法从链接中识别网易云歌单 id' };
+    const r = await netease.getNeteasePlaylist(id, onProgress);
+    return r;
+  } catch (e) {
+    return { error: e?.message || '网易云歌单解析失败' };
+  }
 }
 
 // ---------- 封面 ----------
@@ -370,6 +413,31 @@ export async function getSongUrlVip(hash, quality = '320') {
   } catch {
     return [];
   }
+}
+
+/**
+ * 统一取链(双平台,2026-11):
+ * - 网易云:走 /api/netease/song/url;freeTrialInfo 非空 = 当前身份只有试听片段,
+ *   按【用户约定】VIP 曲没有 VIP 权限直接判不可播(reason='vip'),不播放试听片段;
+ * - 酷狗:保持原逻辑(登录优先 320k,回退公开音源兜底)。
+ * player.js 只认本函数,不再自己拼两条链。
+ */
+export async function resolveSongUrlForPlay(song) {
+  if (song?.source === 'netease') {
+    const r = await netease.resolveNeteaseUrl(song.id);
+    if (!r.urls.length) return { urls: [], reason: 'vip' };
+    if (r.freeTrial) return { urls: [], reason: 'vip', freeTrialEnd: r.freeTrial.end };
+    return { urls: r.urls, br: r.br };
+  }
+  const hash = song?.hash || '';
+  let urls = [];
+  if (hasLogin()) {
+    urls = await getSongUrlVip(song.hash320 || hash, '320');
+    if (!urls.length) urls = await getSongUrlVip(hash, '128');
+  }
+  const fallback = await resolvePlayUrl(hash);
+  urls = urls.concat((fallback.urls || []).filter((u) => !urls.includes(u)));
+  return { urls };
 }
 
 // ---------- 登录 / VIP ----------

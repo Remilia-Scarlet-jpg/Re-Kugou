@@ -205,6 +205,8 @@ export function getPlaylists() {
 export function getPlaylistSongs(pl) {
   const locals = getSongs(pl?.songIds || []);
   const onlines = (pl?.onlineSongs || []).map((s) => ({
+    source: s.source === 'netease' ? 'netease' : 'kugou',
+    id: s.id,
     hash: s.hash || '', hash320: s.hash320 || '', localId: '',
     name: s.name || '未知歌曲', artists: s.artists || '未知歌手',
     img: s.img || '', duration: s.duration, albumId: s.albumId || '', local: false,
@@ -212,23 +214,27 @@ export function getPlaylistSongs(pl) {
   return [...locals, ...onlines];
 }
 
-/** 把一首歌加入本地歌单:本地歌 → songIds 引用(localId 去重);在线歌 → onlineSongs 内嵌(hash 去重) */
+/** 把一首歌加入本地歌单:本地歌 → songIds 引用(localId 去重);在线歌 → onlineSongs 内嵌(hash / 网易云 id 去重) */
 export function addSongToPlaylist(plId, song) {
   const pl = state.playlists.find((p) => p.id === plId);
   if (!pl || !song) return false;
   if (song.localId) {
     if (!pl.songIds.includes(song.localId)) pl.songIds.push(song.localId);
-  } else if (song.hash) {
+  } else if (song.hash || (song.source === 'netease' && song.id != null)) {
     if (!pl.onlineSongs) pl.onlineSongs = [];
-    if (!pl.onlineSongs.some((s) => s.hash === song.hash)) {
+    const isNe = song.source === 'netease';
+    const dup = pl.onlineSongs.some((s) => (isNe ? s.source === 'netease' && s.id === song.id : s.hash === song.hash));
+    if (!dup) {
       pl.onlineSongs.push({
-        hash: song.hash, hash320: song.hash320 || '', name: song.name || '未知歌曲',
+        source: isNe ? 'netease' : 'kugou',
+        id: isNe ? song.id : undefined,
+        hash: song.hash || '', hash320: song.hash320 || '', name: song.name || '未知歌曲',
         artists: song.artists || '未知歌手', img: song.img || '', duration: song.duration,
         albumId: song.albumId || '', addedAt: Date.now(),
       });
     }
   } else {
-    return false; // 无标识的歌(既非本地又无 hash)不收
+    return false; // 无标识的歌(既非本地又无 hash/id)不收
   }
   saveMeta();
   return true;

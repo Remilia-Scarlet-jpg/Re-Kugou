@@ -14,6 +14,7 @@ const https = require('node:https');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const weDiscovery = require('./electron/we-discovery.js');
 
 const PORT = Number(process.env.PORT || process.argv[2] || 3001);
 const WEB_DIR = path.join(__dirname, 'web');
@@ -57,7 +58,12 @@ function serveStatic(res, urlPath) {
   const filePath = urlPath === '/' ? path.join(WEB_DIR, 'index.html') : p;
   fs.readFile(filePath, (err, buf) => {
     if (err) return sendJson(res, 404, { ok: false, error: 'not found' });
-    send(res, 200, buf, { 'Content-Type': MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream' });
+    const ext = path.extname(filePath).toLowerCase();
+    send(res, 200, buf, {
+      'Content-Type': MIME[ext] || 'application/octet-stream',
+      // 场景壁纸宿主页要被 index.html 自己 iframe 嵌入:DENY 会连同源一起挡掉
+      ...(filePath.endsWith(`${path.sep}scene-wallpaper.html`) ? { 'X-Frame-Options': 'SAMEORIGIN' } : {}),
+    });
   });
 }
 
@@ -505,6 +511,187 @@ function proxyPlaylistById(res, id) {
   );
 }
 
+// ---------- 网易云音乐代理(第二数据源,2026-11 接入) ----------
+// 为什么经本服务转发而不是浏览器直连 :3002:
+//   1) 网易云 API 进程(开源 NeteaseCloudMusicApi)不回 CORS 头,页面 fetch 会被浏览器拦截;
+//   2) 登录 cookie(MUSIC_U)必须留在服务端 —— 127.0.0.1 下 cookie 不区分端口,放浏览器会与
+//      酷狗 cookie 同域混发,而且任何脚本都能读;这里只回状态不回凭据。
+// 只允许白名单接口,不把它变成任意代理。
+const NETEASE_API = process.env.REKG_NETEASE_API || 'http://127.0.0.1:3002';
+const NETEASE_COOKIE_FILE = process.env.APPDATA ? path.join(process.env.APPDATA, 'REKG', 'netease-cookie.json') : '';
+const NETEASE_ROUTES = new Set([
+  'search', 'song/url', 'song/url/v1', 'song/detail', 'lyric', 'search/suggest',
+  // 歌单(2026-12):详情取 meta + trackIds;track/all 仅登录态分页取全量
+  'playlist/detail', 'playlist/track/all',
+  'login/qr/key', 'login/qr/create', 'login/qr/check', 'login/status', 'login/refresh',
+  'user/account', 'user/detail', 'vip/info', 'logout',
+]);
+let ncmCookie = '';
+try {
+  if (NETEASE_COOKIE_FILE) ncmCookie = fs.readFileSync(NETEASE_COOKIE_FILE, 'utf8').trim();
+} catch { /* 首次运行还没登录过 */ }
+
+function saveNeteaseCookie() {
+  try {
+    if (!NETEASE_COOKIE_FILE) return;
+    fs.mkdirSync(path.dirname(NETEASE_COOKIE_FILE), { recursive: true });
+    fs.writeFileSync(NETEASE_COOKIE_FILE, ncmCookie, { encoding: 'utf8', mode: 0o600 });
+  } catch { /* 写盘失败不影响本次登录 */ }
+}
+
+/** 合并上游 Set-Cookie(登录成功时 MUSIC_U 等写入;过期删除按空值/Max-Age=0 处理) */
+function mergeNeteaseCookie(setCookie) {
+  const map = new Map();
+  for (const part of String(ncmCookie || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) map.set(part.slice(0, i).trim(), part.slice(i + 1).trim());
+  }
+  for (const line of [].concat(setCookie || [])) {
+    const text = String(line);
+    const first = text.split(';')[0];
+    const i = first.indexOf('=');
+    if (i <= 0) continue;
+    const key = first.slice(0, i).trim();
+    const val = first.slice(i + 1).trim();
+    if (!val || /max-age=0|expires=thu, 01 jan 1970/i.test(text)) map.delete(key);
+    else map.set(key, val);
+  }
+  ncmCookie = [...map].map(([k, v]) => `${k}=${v}`).join('; ');
+  saveNeteaseCookie();
+}
+
+/** 返给前端的响应一律剥掉 cookie 字段(上游 /login/qr/check 的 body 会带,凭据不进页面) */
+function stripNeteaseSecrets(data) {
+  if (data && typeof data === 'object' && !Array.isArray(data)) {
+    delete data.cookie;
+    if (data.body && typeof data.body === 'object') delete data.body.cookie;
+  }
+  return data;
+}
+
+/** 调网易云 API:GET 参数走 query;cookie 放 POST body,不落 URL(避免上游日志记录凭据) */
+function neteaseRequest(route, query, cb) {
+  const qs = new URLSearchParams();
+  for (const [k, v] of query) if (k !== 'cookie') qs.append(k, v);
+  const base = NETEASE_API.replace(/\/+$/, '');
+  let u;
+  try {
+    u = new URL(`${base}/${route}?${qs}`);
+  } catch {
+    return cb(new Error('bad upstream'));
+  }
+  const payload = JSON.stringify({ cookie: ncmCookie || '' });
+  const lib = u.protocol === 'https:' ? https : http;
+  let done = false;
+  const finish = (...a) => {
+    if (done) return;
+    done = true;
+    cb(...a);
+  };
+  const up = lib.request(
+    u,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(payload),
+        Accept: 'application/json',
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36',
+      },
+    },
+    (upRes) => {
+      const chunks = [];
+      upRes.on('data', (c) => chunks.push(c));
+      upRes.on('end', () => {
+        if (upRes.headers['set-cookie']) mergeNeteaseCookie(upRes.headers['set-cookie']);
+        let data = null;
+        try {
+          data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        } catch {
+          data = { code: -1, message: '网易云服务响应异常' };
+        }
+        // 登录模块的 cookie 也可能在 body.cookie(NeteaseCloudMusicApi 的模块返回形状)
+        if (data && Array.isArray(data.cookie)) mergeNeteaseCookie(data.cookie);
+        finish(null, upRes.statusCode, stripNeteaseSecrets(data));
+      });
+    }
+  );
+  up.on('error', () => finish(new Error('netease api offline')));
+  up.setTimeout(10000, () => {
+    up.destroy();
+    finish(new Error('netease api timeout'));
+  });
+  up.end(payload);
+}
+
+function proxyNetease(pathname, searchParams, res) {
+  const route = pathname.replace(/^\/api\/netease\/?/, '');
+  if (!route || !NETEASE_ROUTES.has(route)) return sendJson(res, 404, { ok: false, error: '未知的网易云接口' });
+  neteaseRequest(route, searchParams, (err, status, data) => {
+    if (err) return sendJson(res, 502, { ok: false, error: '网易云服务不可用,请确认它已启动(:3002)' });
+    if (route === 'logout') {
+      ncmCookie = '';
+      saveNeteaseCookie();
+    }
+    sendJson(res, 200, { ok: true, status, data });
+  });
+}
+
+/**
+ * 网易云分享短链解析(163cn.tv/xxxx):只跟一次跳转读 Location,从中提歌单 id。
+ * 不抓正文(短链落点是 SPA 壳,页面里没有歌单数据);白名单只放网易云域,防被当成任意跳转代理。
+ * → {ok:true,id} / {ok:false,error}
+ */
+const NETEASE_SHARE_HOSTS = new Set(['163cn.tv', 'music.163.com', 'y.music.163.com']);
+function resolveNeteaseShare(rawUrl, res) {
+  let u;
+  try {
+    u = new URL(String(rawUrl || ''));
+  } catch {
+    return sendJson(res, 400, { ok: false, error: '无效的链接' });
+  }
+  if (u.username || u.password) return sendJson(res, 502, { ok: false, error: '非法上游地址' });
+  const pickId = (href) => {
+    const m = String(href || '').match(/playlist\?(?:[^#]*?&)?id=(\d+)/i) || String(href || '').match(/[#?&]id=(\d+)/i);
+    return m ? m[1] : '';
+  };
+  if (!/^https?:$/.test(u.protocol) || !NETEASE_SHARE_HOSTS.has(u.hostname)) {
+    return sendJson(res, 502, { ok: false, error: '非法上游地址' });
+  }
+  const direct = pickId(u.href);
+  if (direct) return sendJson(res, 200, { ok: true, id: direct });
+  let done = false;
+  const finish = (obj) => {
+    if (done) return;
+    done = true;
+    sendJson(res, 200, obj);
+  };
+  const lib = u.protocol === 'https:' ? https : http;
+  const req = lib.get(
+    u,
+    {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
+        Accept: 'text/html,application/xhtml+xml',
+      },
+    },
+    (upRes) => {
+      upRes.resume();
+      const loc = upRes.headers.location;
+      const id = pickId(loc ? new URL(loc, u.href).href : u.href);
+      if (id) return finish({ ok: true, id });
+      finish({ ok: false, error: '短链未指向歌单(请用歌单分享链接)' });
+    }
+  );
+  req.on('error', () => finish({ ok: false, error: '短链解析失败,请检查网络' }));
+  req.setTimeout(8000, () => {
+    req.destroy();
+    finish({ ok: false, error: '短链解析超时' });
+  });
+}
+
 // ---------- AI 歌词翻译(可选:配置了 LLM 才工作) ----------
 // 为什么放服务端:key 不能进页面(localStorage 谁都能看),浏览器直连第三方还有 CORS;
 // 放这里还能统一做长度上限/超时/错误脱敏。未配置 key 时返回 {ok:false, reason:'nokey'},前端静默降级。
@@ -690,6 +877,135 @@ async function proxyTranslate(req, res) {
   }
 }
 
+// ---------- Wallpaper Engine 场景壁纸(2026-11 接入) ----------
+// 浏览器侧在 iframe(web/scene-wallpaper.html)里跑 WebWallGL 引擎,引擎经 httpSource() 自己
+// 拉 project.json / scene.pkg,所以这里必须给出一个**可访问的目录**:
+//   GET /api/we/inventory            清单(60s 探测缓存 + 10s 清单缓存)
+//   GET /api/we/files/<token>/<rel>  真实资源;**必须支持 Range**(scene.pkg 最大 336MB)
+//   GET /api/we/preview/<token>      工坊预览图
+// token = base64url(绝对路径);解码后必须落在本次探测出的允许根内(路径围栏 fail-closed)。
+// 安全:token 是路径不是 ID,所以两层围栏 —— 先验目录在允许根内,再验拼接结果不越出该目录。
+const WE_MIME = {
+  '.pkg': 'application/octet-stream',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mp3': 'audio/mpeg',
+  '.ogg': 'audio/ogg',
+  '.wav': 'audio/wav',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
+const statP = (p) => new Promise((resolve) => fs.stat(p, (err, st) => resolve(err ? null : st)));
+
+/** 文件响应:Range(206)/ 全量(200)/ HEAD / 416 —— 不给 Range 的 336MB 包会整包重拉 */
+function sendFileRange(req, res, filePath) {
+  fs.stat(filePath, (err, st) => {
+    if (err || !st.isFile()) return sendJson(res, 404, { ok: false, error: 'not found' });
+    const total = st.size;
+    const mime = WE_MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
+    const headers = {
+      'Content-Type': mime,
+      'Accept-Ranges': 'bytes',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'strict-origin-when-cross-origin',
+    };
+    const m = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || '').trim());
+    const hasRange = !!(m && (m[1] || m[2]));
+    if (!hasRange) {
+      res.writeHead(200, { ...headers, 'Content-Length': total });
+      if (req.method === 'HEAD') return res.end();
+      return fs.createReadStream(filePath).pipe(res);
+    }
+    const start = m[1] ? Number(m[1]) : Math.max(0, total - Number(m[2]));
+    const end = m[1] && m[2] ? Math.min(Number(m[2]), total - 1) : total - 1;
+    if (!(start >= 0) || start > end || start >= total) {
+      res.writeHead(416, { ...headers, 'Content-Range': `bytes */${total}` });
+      return res.end();
+    }
+    res.writeHead(206, {
+      ...headers,
+      'Content-Range': `bytes ${start}-${end}/${total}`,
+      'Content-Length': end - start + 1,
+    });
+    if (req.method === 'HEAD') return res.end();
+    fs.createReadStream(filePath, { start, end }).pipe(res);
+  });
+}
+
+// 清单缓存:106 个目录每次全扫约百毫秒级,面板反复开关时没必要重复读盘
+const weScanCache = { t: 0, value: null };
+
+async function weInventory(res, force) {
+  const info = await weDiscovery.getDiscovery(force);
+  if (!force && weScanCache.value && Date.now() - weScanCache.t < 10 * 1000) {
+    return sendJson(res, 200, { ok: true, ...weScanCache.value });
+  }
+  const items = await weDiscovery.scanInventory(info);
+  const payload = {
+    found: info.contentRoots.length > 0 || !!info.installDir,
+    installDir: info.installDir || '',
+    libraries: info.libraries.map((p) => path.basename(p)),
+    total: items.length,
+    sceneCount: items.filter((i) => i.type === 'scene').length,
+    items,
+  };
+  weScanCache.t = Date.now();
+  weScanCache.value = payload;
+  sendJson(res, 200, { ok: true, ...payload });
+}
+
+/** /api/we/files/<token>/<相对路径>:目录 token + 目录内相对路径,两层围栏 */
+async function weFiles(req, res, url) {
+  let rest;
+  try {
+    rest = decodeURIComponent(url.pathname.slice('/api/we/files/'.length));
+  } catch {
+    return sendJson(res, 400, { ok: false, error: 'bad path' });
+  }
+  const slash = rest.indexOf('/');
+  if (slash < 0) return sendJson(res, 400, { ok: false, error: 'bad path' });
+  const dir = weDiscovery.pathFromToken(rest.slice(0, slash));
+  const rel = rest.slice(slash + 1);
+  if (!dir || !rel) return sendJson(res, 400, { ok: false, error: 'bad token' });
+  const info = await weDiscovery.getDiscovery();
+  const roots = weDiscovery.allowedRoots(info);
+  if (!weDiscovery.isAllowedPath(dir, roots)) return sendJson(res, 403, { ok: false, error: 'forbidden' });
+  const dirStat = await statP(dir);
+  if (!dirStat || !dirStat.isDirectory()) return sendJson(res, 404, { ok: false, error: 'not found' });
+  const abs = path.resolve(dir, rel);
+  const dirPrefix = path.resolve(dir).toLowerCase() + path.sep;
+  if (!abs.toLowerCase().startsWith(dirPrefix) || !weDiscovery.isAllowedPath(abs, roots)) {
+    return sendJson(res, 403, { ok: false, error: 'forbidden' });
+  }
+  sendFileRange(req, res, abs);
+}
+
+/** /api/we/preview/<token>:工坊预览图(清单里 previewToken 就是磁盘绝对路径) */
+async function wePreview(req, res, url) {
+  const abs = weDiscovery.pathFromToken(url.pathname.slice('/api/we/preview/'.length));
+  if (!abs) return sendJson(res, 400, { ok: false, error: 'bad token' });
+  const info = await weDiscovery.getDiscovery();
+  if (!weDiscovery.isAllowedPath(abs, weDiscovery.allowedRoots(info))) {
+    return sendJson(res, 403, { ok: false, error: 'forbidden' });
+  }
+  sendFileRange(req, res, abs);
+}
+
 const server = http.createServer((req, res) => {
   let url;
   try {
@@ -717,6 +1033,14 @@ const server = http.createServer((req, res) => {
 
   if (url.pathname === '/api/url') return resolveUrl(res, url.searchParams);
   if (url.pathname === '/api/playlist') return proxyPlaylist(res, url.searchParams);
+  // 网易云分享短链(163cn.tv)→ 只是跟一次跳转取歌单 id,不抓正文
+  if (url.pathname === '/api/netease-share') return resolveNeteaseShare(url.searchParams.get('url'), res);
+  // 网易云数据源:统一经本服务转发(2026-11 双平台接入)
+  if (url.pathname.startsWith('/api/netease/')) return proxyNetease(url.pathname, url.searchParams, res);
+  // Wallpaper Engine 场景壁纸(2026-11 接入):清单 / 资源(带 Range)/ 预览图
+  if (url.pathname === '/api/we/inventory') return weInventory(res, url.searchParams.get('refresh') === '1');
+  if (url.pathname.startsWith('/api/we/files/')) return weFiles(req, res, url);
+  if (url.pathname.startsWith('/api/we/preview/')) return wePreview(req, res, url);
 
   let p;
   try {

@@ -91,16 +91,18 @@ function ensureChannel() {
 
 function buildSnapshot() {
   const song = player.queue[player.index] || {};
+  // 曲目键:酷狗 hash / 网易云 n:<id>(网易云曲目 hash 恒空,不能拿空串当「已加载」判据)
+  const key = song.hash || (song.source === 'netease' && song.id != null ? `n:${song.id}` : '');
   // 只发有时间轴的行(无时间轴的静态歌词没有可外推的 time,发过去会被当成最后一行)
   const lyric = (lyricsView.lines || [])
     .filter((l) => typeof l.time === 'number')
     .map((l) => ({ time: l.time, text: l.text, trans: l.trans || '' }));
   return {
-    hash: song.hash || '',
+    hash: key,
     title: song.name || '未在播放',
     artist: song.artists || '',
     lyric,
-    lyricLoaded: !!(song.hash && lyric.length),
+    lyricLoaded: !!(key && lyric.length),
     playing: player.state === 'playing',
     playback: {
       time: player.getPosition(),
