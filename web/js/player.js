@@ -8,6 +8,7 @@
  * - 所有异步步骤携带 playToken 竞态守卫,用户快速切歌时旧流程自动作废
  */
 import * as api from './api.js';
+import * as netease from './netease.js';
 import * as localMusic from './local-music.js';
 import { CONFIG } from './config.js';
 import { clamp, debounce } from './utils.js';
@@ -188,9 +189,95 @@ class Player {
     }
   }
 
-  /** 预取某首歌的播放地址(后台,失败静默);传 song 对象(_resolveWithCache 读 song.hash/hash320) */
+  /** 加入播放队列(自定义队列):next=true 插到当前曲之后,否则追加队尾。
+   *  队列原本为空时只挂起 + 点亮播放条,不自动出声(浏览器要求用户手势)。 */
+  addToQueue(song, { next = false } = {}) {
+    if (!song) return null;
+    if (this.queue.length >= CONFIG.MAX_QUEUE_ITEMS) {
+      this._emit('toast', `队列已满(${CONFIG.MAX_QUEUE_ITEMS} 首),先清掉几首吧`);
+      return null;
+    }
+    const at = next && this.index >= 0 ? this.index + 1 : this.queue.length;
+    this.queue = [...this.queue.slice(0, at), song, ...this.queue.slice(at)];
+    if (this.index < 0) {
+      this.index = 0;
+      this._emit('songchange', { song: this.getCurrent(), index: this.index });
+    }
+    this._emit('queuechange', { queue: this.queue, index: this.index });
+    return at;
+  }
+
+  /** 从队列移除指定下标:删当前曲时按原播放状态接到下一首(暂停态只换曲不出声) */
+  removeFromQueue(i) {
+    if (i < 0 || i >= this.queue.length) return false;
+    const wasCurrent = i === this.index;
+    const wasActive = this.state === 'playing' || this.state === 'loading' || this.state === 'resolving';
+    const q = [...this.queue.slice(0, i), ...this.queue.slice(i + 1)];
+    this.queue = q;
+    if (!q.length) {
+      if (wasCurrent) {
+        this._token++; // 作废旧解析
+        this.audio.pause();
+        this._revokeLocalSrc();
+        this.audio.removeAttribute('src');
+        this.audio.load();
+        this._setState('idle');
+      }
+      this.index = -1;
+      this._emit('queuechange', { queue: [], index: -1 });
+      return true;
+    }
+    if (i < this.index) {
+      this.index -= 1;
+    } else if (wasCurrent) {
+      this.index = Math.min(i, q.length - 1);
+      this._token++; // 作废旧解析,防迟到回调覆盖新曲
+      if (wasActive) {
+        this._playIndex(this.index);
+        return true; // _playIndex 自己会发 songchange/queuechange
+      }
+      this.audio.pause();
+      this._revokeLocalSrc();
+      this.audio.removeAttribute('src');
+      this.audio.load();
+      this._setState('paused');
+      this._emit('songchange', { song: this.getCurrent(), index: this.index });
+    }
+    this._emit('queuechange', { queue: this.queue, index: this.index });
+    return true;
+  }
+
+  /** 拖拽排序提交:order = 旧下标的新排列(新队列[k] = 旧队列[order[k]]);
+   *  只换数组与当前下标,不断音频链、不重播当前曲。 */
+  setQueueOrder(order) {
+    if (!Array.isArray(order) || order.length !== this.queue.length) return false;
+    const seen = new Set();
+    for (const i of order) {
+      if (!Number.isInteger(i) || i < 0 || i >= this.queue.length || seen.has(i)) return false;
+      seen.add(i);
+    }
+    const old = this.queue;
+    const oldIndex = this.index;
+    this.queue = order.map((i) => old[i]);
+    if (oldIndex >= 0) this.index = order.indexOf(oldIndex);
+    this._emit('queuechange', { queue: this.queue, index: this.index });
+    return true;
+  }
+
+  /** 一键置顶 / 置底:内部复用 setQueueOrder,当前播放曲的位置跟着重算,不打断播放 */
+  moveInQueue(i, where) {
+    if (i < 0 || i >= this.queue.length) return false;
+    const order = this.queue.map((_, k) => k);
+    order.splice(i, 1);
+    if (where === 'top') order.unshift(i);
+    else if (where === 'bottom') order.push(i);
+    else return false;
+    return this.setQueueOrder(order);
+  }
+
+  /** 预取某首歌的播放地址(后台,失败静默);传 song 对象(_resolveWithCache 读 hash 或网易云 id) */
   prefetch(song) {
-    if (!song?.hash) return;
+    if (!song?.hash && !(song?.source === 'netease' && song.id != null)) return;
     this._resolveWithCache(song).catch(() => {});
   }
 
@@ -279,7 +366,7 @@ class Player {
   // ---------- 核心:解析 URL 并播放 ----------
   async _playIndex(i) {
     const song = this.queue[i];
-    if (!song || (!song.hash && !song.localId)) return;
+    if (!song || (!song.hash && !song.localId && !(song.source === 'netease' && song.id != null))) return;
 
     const token = ++this._token; // 一切异步步骤之前的竞态守卫
     this._ensureGraph(); // 惰性构建 Web Audio 管线(须在用户手势栈内,同步部分立即执行)
@@ -291,9 +378,9 @@ class Player {
 
     if (song.localId) return this._playLocal(song, token); // 本地歌:绕过 URL 解析/换源
 
-    let urls;
+    let result;
     try {
-      urls = await this._resolveWithCache(song);
+      result = await this._resolveWithCache(song);
     } catch {
       if (token !== this._token) return;
       this._failSong('音源解析失败,请检查网络');
@@ -301,11 +388,12 @@ class Player {
     }
     if (token !== this._token) return;
 
-    if (!urls.length) {
-      this._failSong('播放失败,该歌曲可能为VIP或已下架');
+    if (!result.urls.length) {
+      // 网易云 VIP 曲:当前身份只有试听片段或无权限 → 按用户约定直接提示,不播放试听
+      this._failSong(result.reason === 'vip' ? this._vipMsg(song) : '播放失败,该歌曲可能为VIP或已下架');
       return;
     }
-    this._tryUrls(song, urls, 0, token);
+    this._tryUrls(song, result.urls, 0, token);
   }
 
   /** 本地歌播放:IDB 懒取 blob → objectURL 直连;加载失败自愈(清元数据)后走失败流程 */
@@ -351,23 +439,34 @@ class Player {
     }
   }
 
-  /** 带 TTL 缓存的 URL 解析;已登录优先走登录音源接口(VIP/高音质),失败回退公开音源 */
+  /** 带 TTL 缓存的 URL 解析(双平台);返回 {urls, reason?, freeTrialEnd?} */
   async _resolveWithCache(song) {
-    const hash = song.hash;
-    const cached = this._urlCache.get(hash);
-    if (cached && Date.now() - cached.at < URL_CACHE_TTL) return cached.urls;
-    const r = await api.resolvePlayUrl(hash);
-    const fallback = r.urls || [];
-    let urls = [];
-    if (api.hasLogin()) {
-      // 登录:优先 320k,拿不到再试 128k(均走 v5 明文 mp3)
-      urls = await api.getSongUrlVip(song.hash320 || hash, '320');
-      if (!urls.length) urls = await api.getSongUrlVip(hash, '128');
+    const key = song?.source === 'netease' ? `n:${song.id}` : `k:${song?.hash || ''}`;
+    const cached = this._urlCache.get(key);
+    if (cached && Date.now() - cached.at < URL_CACHE_TTL) return cached;
+    const r = await api.resolveSongUrlForPlay(song);
+    const entry = {
+      urls: r.urls || [],
+      reason: r.reason || '',
+      freeTrialEnd: r.freeTrialEnd,
+      at: Date.now(),
+    };
+    this._urlCache.set(key, entry);
+    return entry;
+  }
+
+  /** 登录/退出后清空取链缓存:未登录时缓存的「VIP 不可播」结果会拦住登录后的重试(TTL 10 分钟) */
+  clearUrlCache() {
+    this._urlCache.clear();
+  }
+
+  /** VIP 拦截提示:按平台与登录状态给具体指引(没有 VIP 权益就明确说不能播) */
+  _vipMsg(song) {
+    if (song?.source === 'netease') {
+      if (!netease.hasNeteaseLogin()) return '网易云 VIP 歌曲:请先在登录弹窗登录网易云账号';
+      return '网易云 VIP 歌曲:当前账号没有 VIP 权益,无法播放';
     }
-    // 公开音源兜底:登录音源失效时免费曲仍可播
-    urls = urls.concat(fallback.filter((u) => !urls.includes(u)));
-    this._urlCache.set(hash, { urls, at: Date.now() });
-    return urls;
+    return '播放失败,该歌曲可能为VIP或已下架';
   }
 
   /** 逐个尝试候选地址,error 事件驱动换下一个 */

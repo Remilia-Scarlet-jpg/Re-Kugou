@@ -5,7 +5,7 @@
 ## 项目定位
 
 - 零依赖原生 ES 模块音乐播放器,无构建步骤;`web/` 由 `server.js`(:3001)静态服务
-- 数据源 = 本地 KuGouMusicApi 源码版(`api\`,:3000),**酷狗音乐**
+- 数据源 = 本地 KuGouMusicApi 源码版(`api\`,:3000)**酷狗音乐** + 网易云 API(`tools\netease-api`,:3002,2026-11 接入);双平台登录/搜索/播放,详见下方「第二数据源:网易云」
 - 仅供学习交流,尊重版权、勿商用(此声明保留在所有用户可见文档中)
 
 ## 硬性约束(违反即出错)
@@ -44,7 +44,7 @@
   - 注入只经 preload(contextIsolation+sandbox 全开);页面不得拿 ipcRenderer 本体
   - 窗口控件/拖拽条零 border(铁律 #6 延续);**登录入口 = 抽屉用户大标题,主页右上角登录按钮已移除**;桌词小窗 = 无边框透明置顶 BrowserWindow(setWindowOpenHandler,页面 moveBy/7s 自关零改动)
   - 根 package.json **dependencies 必须留空**(防 electron-builder 误捆);api 依赖经 `npm run stage` 从 lockfile 图遍历入包;打包 = `npm run dist`;产物 `release\REKG Setup x.y.z.exe`;卸载保留 `%APPDATA%\REKG` 数据(旧版「星际音乐」数据目录由 main.js 启动时自动改名迁移)
-  - **版本号规则(先生定调,每次打包前照此改 package.json version)**:每次修改 +0.0.1;patch 累计满 10 次进位 minor +0.1 且 patch 归零(如 1.0.9 的下一次 → 1.1.0);**同一轮内的多次修正不重复进位**。已打包基线:1.1.1(2026-09-12 热搜移除)/ 1.1.2(2026-09-13 界面调整五项)/ **1.1.3(2026-09-17 视觉面板分组收缩 / 歌单取全量 / 收藏他人歌单 / 「我的酷狗」页 / 桌词锁定穿透 / 壁纸音量 / 音量持久化)** —— 1.1.3 安装包已产出(`release\REKG Setup 1.1.3.exe`);**当前基准 1.1.6**(先生 2026-11-06 定调:把 1.2.x 这批更新**统一归档为 1.1.6**;⚠️ 数值上低于本地已打过的 1.1.9/1.2.0/1.2.1 —— 那三个是 560MB 的异常包(见下方「打包坑」),`release/` 里可能还留着,装 1.1.6 前先卸载旧版),下次打包按规则进位为 **1.1.7**
+  - **版本号规则(先生定调,每次打包前照此改 package.json version)**:每次修改 +0.0.1;patch 累计满 10 次进位 minor +0.1 且 patch 归零(如 1.0.9 的下一次 → 1.1.0);**同一轮内的多次修正不重复进位**。已打包基线:1.1.1(2026-09-12 热搜移除)/ 1.1.2(2026-09-13 界面调整五项)/ **1.1.3(2026-09-17 视觉面板分组收缩 / 歌单取全量 / 收藏他人歌单 / 「我的酷狗」页 / 桌词锁定穿透 / 壁纸音量 / 音量持久化)** —— 1.1.3 安装包已产出(`release\REKG Setup 1.1.3.exe`);**当前基准 1.1.6**(先生 2026-11-06 定调:把 1.2.x 这批更新**统一归档为 1.1.6**;⚠️ 数值上低于本地已打过的 1.1.9/1.2.0/1.2.1 —— 那三个是 560MB 的异常包(见下方「打包坑」),`release/` 里可能还留着,装 1.1.6 前先卸载旧版);**2026-11-21 场景壁纸轮已进位:package.json = 1.1.9**(1.1.8 已被双平台接入轮占用;本轮多次修正只进一次),下次打包出 1.1.9;**2026-12-04 歌曲展示切换 + 自定义队列轮已进位:package.json = package-lock.json = 1.2.0**(1.1.9 patch 累计满 10 → minor 进位;**由先生手动打包**),下次打包出 1.2.0
   - 测试:安装版带 `--remote-debugging-port=9229` 启动 + `VMP_CDP_USE_EXISTING=1 node scripts/cdp_test.js`(attach 现有 target,/json/new 在 Electron 不可靠);dev 模式需 `ELECTRON_DISABLE_SECURITY_WARNINGS=1` 防 S9 误报
   - **本机环境坑:用户的 bash profile 全局设了 `ELECTRON_RUN_AS_NODE=1`**,CLI 启动 electron 必须 `env -u ELECTRON_RUN_AS_NODE`(否则以纯 Node 运行、require('electron') 返回路径字符串);资源管理器双击 exe 不受影响
   - 镜像:`.npmrc` 三 key(registry/electron_mirror/electron_builder_binaries_mirror 均 npmmirror),安装失败先查镜像
@@ -84,6 +84,19 @@
 - **server.js 上游请求回调必须 once 防重**(2026-08-16 实测崩溃):upstreamGet 超时 destroy 后 socket 仍可再触发 error、且重试期间迟到事件不得二次回调,否则「分享链接无法打开」响应头已发出、重试成功后 finishShare 再写 → ERR_HTTP_HEADERS_SENT → 子进程退出 → Electron 壳 fatal 整个应用退出。upstreamGet/upstreamGetRetry 现均带 done 防重,勿删
 - **安装版测试受系统锁屏影响**:Windows 锁屏(LockApp.exe 在跑)时页面 visibility=hidden、rAF 完全停摆 → S12d 相机漂移/FOV 断言必失败(3D 渲染暂停本身是产品设计行为,壁纸窗口不可见就不该烧 GPU);同环境下 **S23「透明度未被快照顶回」也会挂**(computed opacity 读的是 CSS transition 插值,hidden 窗口过渡时钟冻结停在中间值——滑杆逻辑值/拖动守卫/fx 回写等逻辑断言不受影响,2026-08-18 安装版两次 215/216 均为该单项);安装版全绿需要桌面处于解锁状态,失败前先查 LockApp.exe
 
+## 第二数据源:网易云(2026-11 接入)
+
+- **服务**:`tools/netease-api`(NeteaseCloudMusicApiBackup 备份仓库 v4.25.0,`npm install --omit=dev`);独立端口 **3002**(`PORT=3002 HOST=127.0.0.1 node app.js`),启动时会联网 register_anonimous(失败可继续)。打包:`scripts/stage-app.js` 复制到 `build/staging/netease-api`(25.5MB / 176 包;依赖按 lockfile 实际安装位置全量复制,含嵌套 `node_modules/xxx/node_modules/yyy`,不能只从根依赖图走,否则漏 readable-stream/escodegen);Electron 三服务 fork(3000/3001/3002),网易云未就绪只警告不 fatal,3002 被占用时跳过内置 fork
+- **代理**:根 `server.js` 的 `/api/netease/<route>?<query>` 白名单转发(`search|song/url|song/url/v1|song/detail|lyric|login/*|user/*|vip/info|logout`);cookie 由服务端持有(`%APPDATA%\REKG\netease-cookie.json`),经 POST body 传给上游不落 URL;返回前 `stripNeteaseSecrets` 剥 cookie,前端只拿状态
+- **登录**:抽屉两个按钮 `#login-kugou-btn` / `#login-netease-btn`,登录弹窗顶部平台胶囊(默认酷狗,`#login-tab-kugou/netease`);网易云 `/login/qr/key|create|check`(800/801/802/803),803 时代理合并 Set-Cookie;本地标记 `vmp.login.netease.v1`(userId/nickname/vipType/vipName);用户页改为「我的账号」:两张账号卡各管各的登录/退出(`#user-logout` 酷狗 / `#nc-logout` 网易云),下方听歌排行仍只针对酷狗
+- **搜索**:`web/js/multi-source.js` —— 主平台(`vmp.source.primary.v1` 手动 > 最近登录 > 默认酷狗)最高相关分 ≥360(分词全覆盖档)即止,否则换次平台;次平台未登录即匿名搜索;结果带 `source` 角标(`.src-tag.src-kugou/.src-netease`),跨平台同名同歌手去重时主平台优先
+- **歌单分享链接(2026-12,「我的歌单」支持网易云)**:`parsePlaylistInput`(web/js/api.js)识别 `music.163.com/playlist?id=`、`#/playlist?id=`、`y.music.163.com/m/playlist?id=`、分享文案里夹带的链接(尾部中文标点剥离)与 `163cn.tv` 短链;`uct2` 等噪声参数忽略。返回 `{neteaseId}` 或 `{neteaseUrl}`,酷狗分支保持不变(网易云判断必须在酷狗 `kugou.com` 匹配之前)。取数 `netease.getNeteasePlaylist(id)`:**已登录 → `/playlist/track/all` 分页(limit/offset 各 500)取全量;未登录 → `/playlist/detail` 的 trackIds + `/song/detail` 每批 500 id 补全,按匿名口径取**(2026-12-05 实测匿名 trackIds 与 song/detail 均无 1000 首截断,11000 首歌单 13s 拉完;`playlist/track/all` 匿名单页 limit=1000/offset=1000 偶发 502,故登录路径才用它)。`playlist/detail` 自身会带回前 1000 首完整对象,先收下再补缺,可省一批请求。防御上限 `PLAYLIST_MAX_TRACKS=20000`。服务端 `/api/netease` 白名单已加 `playlist/detail`、`playlist/track/all`;短链解析走新路由 `/api/netease-share?url=`(只跟一次 Location 提 id,host 白名单 163cn.tv/music.163.com/y.music.163.com,不抓正文)。前端持久化键前缀 **`nc:<id>`**(与酷狗数字歌单号/分享链接区分),卡片带 `.src-tag.src-netease` 角标 + `source:'netease'`/`mode`/`trackCount` 字段,点击进 `renderNeteasePlaylist()` 每次现拉(歌单随账号变化,不本地缓存曲目);网易云曲目用统一键 `n:<id>` 进队列播放
+- **歌模型**:所有 Song 带 `source`('kugou'|'netease');网易云曲目 `id` + 空 hash,统一唯一键 `n:<id>`(`ui.js songKey` / store 队列校验 / lyrics 切歌守卫 / 桌词快照 / translate 缓存键)
+- **播放**:`api.resolveSongUrlForPlay()` 统一取链;网易云 `/song/url` 返回 `freeTrialInfo`(VIP 曲匿名 45s 试听)→ 一律判不可播并提示「网易云 VIP 歌曲:请先登录/开通 VIP」;直链实测带 `Access-Control-Allow-Origin: *` + Range,**`<audio crossorigin>` 可直连并接入 Web Audio**(实测频谱非零),不需要服务端流式代理
+- **搜索封面坑(2026-11-21)**:网易云 `/search?type=1` 返回的曲目**不带 `al` 字段**(封面/专辑全空,实测直接映射会整排占位图);`netease.js` 的 `searchNetease` 会按 id 批量调 `/song/detail` 补封面/专辑/时长,补全失败静默保留占位图
+- **歌词**:`lyrics.js` 按 source 分支;网易云 `/lyric` 的 `lrc` + `tlyric` 拼接后交 parseLRC 语言配对(`tlyric` 与原文同时间轴)
+- **测试**:S31 用户页断言适配双账号卡;`cdp_test.js` 顺手修了两个既有脚本 bug(S32 `ev4` TDZ、S39/S40 `poll2` 未定义)
+
 ## UI/视觉规范(Mineradio 2.1.0 设计语言)
 
 - token:bg #08090b / paper #0e1014 / ink #e8ecef / muted #8a9099 / 主色 #00f5d4 薄荷 / #2442ff 蓝 / gold #f4d28a / visual-tint #9db8cf
@@ -93,8 +106,8 @@
 
 ## 测试约定
 
-- `node scripts/cdp_test.js` — Node 24 零依赖 WebSocket CDP 驱动,需双服务运行 + Chrome;当前 **340 项**(删安卓后 S36 −1、S44 配色与作用范围 +4;⚠️ 源码里 `grep "check\('"` 只有 323 处 —— 差额来自历史累计口径,**一律以实际运行输出的分母为准**,早退分支可能少几项)。**各 S 段(S1–S43)逐条覆盖明细**已归档到 `docs/CHANGELOG-ARCHIVE.md` 的「测试段明细」;本节只留每次都要守的约定(见下几条)。
-- **安装版验证**:`REKG_ALLOW_DEBUG=1` + `--remote-debugging-port=9229` 启动安装版 + `VMP_CDP_USE_EXISTING=1 node scripts/cdp_test.js`(Chrome 回归 + 安装版同 340 项双绿为交付标准;项数口径见上);**不带 REKG_ALLOW_DEBUG 时 9229 会被 strip**(CDP attach 失败先查该环境变量);attachTarget 已带重试(Electron 新 BrowserWindow 的 target 上 /json/list 有竞态,重开小窗偶发找不到)
+- `node scripts/cdp_test.js` — Node 24 零依赖 WebSocket CDP 驱动,需双服务运行 + Chrome;当前 **382 项**(S47 歌曲展示切换 + 自定义队列 +14;S45 场景壁纸 +4;删安卓后 S36 −1、S44 配色与作用范围 +4;⚠️ 源码里 `grep "check\('"` 与运行分母存在历史累计差额,**一律以实际运行输出的分母为准**,早退分支可能少几项:上游短链只回 10 首时 S8b/S18 会各少几项)。**各 S 段(S1–S47)逐条覆盖明细**已归档到 `docs/CHANGELOG-ARCHIVE.md` 的「测试段明细」;本节只留每次都要守的约定(见下几条)。
+- **安装版验证**:`REKG_ALLOW_DEBUG=1` + `--remote-debugging-port=9229` 启动安装版 + `VMP_CDP_USE_EXISTING=1 node scripts/cdp_test.js`(Chrome 回归 + 安装版同 382 项双绿为交付标准;项数口径见上);**不带 REKG_ALLOW_DEBUG 时 9229 会被 strip**(CDP attach 失败先查该环境变量);attachTarget 已带重试(Electron 新 BrowserWindow 的 target 上 /json/list 有竞态,重开小窗偶发找不到)
 - 测试要求**未登录态**(S10 走二维码弹窗路径);已登录态跑会因「点登录=退出确认」而失败
 - .state-box 类 = 加载态与错误空态共用 → 轮询等待错误态时须排除含 .spinner 的加载态
 - 操作 .nav-item/#search-input 前必须先 openDrawer()
@@ -103,6 +116,9 @@
 - 新功能 = 新增 S 段;跨页面状态用 `window.__APP_*` 标记暴露给测试
 
 ## 近期变更与不变量(2026-09 ~ 2026-11)
+
+- **场景壁纸(Wallpaper Engine 场景 .pkg,2026-11 接入,版本 1.1.9)**:视觉页「壁纸文件」组新增「场景壁纸…」→ 画廊(只列 scene 类型,缩略图 lazy 加载)→ iframe 内 WebWallGL 实时渲染。关键点:①**引擎是 vendor 里的自包含 UMD**(`web/js/vendor/webwallgl.global.min.js`,1.07MB,挂 `window.WebWallGL`;ESM 版对 mediabunny 是裸导入、浏览器无法直接解析,不可用)②**`httpSource(baseUrl)` 的 baseUrl 是项目目录不是文件** —— 传 `…/scene.pkg` 会让引擎去请求 `scene.pkg/project.json` 拿 404(实测踩过);宿主 `web/scene-wallpaper.html` 自带 CSP(`worker-src 'self' blob:` 必带),控制面 `window.__wp`(state/pause/resume/setVolume/setFit/capture/destroy)③**`server.js` 的 `/api/we/*` 三条路由**:`inventory`(60s 探测缓存 + 10s 清单缓存)/`files/<token>/<rel>`(**必须支持 Range**,`scene.pkg` 最大 336MB;token=base64url 绝对路径 → 两层围栏 fail-closed:先验目录在允许根内、再验相对路径不越出该目录)/`preview/<token>`;探测逻辑在 `electron/we-discovery.js`(server.js `require`,**只此一份**;注册表 + libraryfolders.vdf,只认存在 `steamapps/workshop/content/431960` 的库,60s TTL + inflight 去重)④**静态服务原本统一 `X-Frame-Options: DENY`,会把同源 iframe 一起挡掉** → 只对 `scene-wallpaper.html` 改 `SAMEORIGIN`(别改成全站放开)。前端:`wallpaper.js` 新增 `type:'scene'`(切走时 `__wp.destroy()` + `remove()` 回收 WebGL 上下文 —— 浏览器上限约 16 个;生命周期隐藏时 `pause()` 停 rAF);首帧前用 `previewToken` 缩略图垫底,`__wp.state().phase==='live'` 后由看门狗撤掉。已知噪声:引擎在 pkg 路径下仍会探测松散工程入口 `scene.json` → 一条 404(S9 的 isEnvNoise 已豁免)。测试 S45 四项
+- **设置页 + 缓存管理(2026-11-21 先生要求,版本 1.1.8)**:抽屉新增第四个标签「设置」(`#settings-pane`,与浏览/队列/视觉同级;`web/js/settings.js`),内容:缓存位置/占用/更改位置(`electron/main.js` 的 `app:cache-dir-choose` 写 `cache-dir.json`,启动时用 Chromium `disk-cache-dir` 开关生效,**改完需重启**)、清理缓存(`session.defaultSession.clearCache()` + 前端 `player.clearUrlCache()`)、可选「同时清理 AI 歌词译文缓存」(默认不勾,只清 `vmp.lyricTrans.v1.cache`);网页版无 Electron API → 只清内存缓存并提示「网页版缓存由浏览器管理」;清理**不会动**登录态/队列/歌单/本地音乐/IndexedDB。preload 暴露 `cacheInfo/cacheClear/cacheChooseDir`。
 
 - **桌词锁定 + 鼠标穿透(2026-09-12 第三批,先生定调,含一轮返工)**:小窗控制条加 `#dl-lock`,主窗播放条加 `#dl-lock-btn`(仅小窗开着时可见)。**命中判定 = Electron 主进程轮询光标(唯一来源,勿再放回渲染进程)**:锁定后主进程每 60ms 轮询 `screen.getCursorScreenPoint()`,与 `lyricsWindow.getBounds()`(同为 DIP)比较,`可点 = 光标落在右上角控件区(顶部 DL_HOT_H=44 × 右侧 DL_HOT_W=260)`;光标离开窗口或落在歌词本体 → 立即整窗穿透。⚠️ **2026-11-17 去掉了「窗内 2 秒内动过鼠标也算可点」这条**(先生反馈「锁定后点不到桌词后面的地方」):点击必然伴随鼠标移动,那条规则让鼠标一进歌词区域就永远"可点",歌词区等于完全挡住桌面,锁定形同虚设。现在歌词本体每一寸都立即穿透,只有控件区能点。判定结果经 `webContents.send('dl:hit')` 推回小窗,只用于 🔒 的淡入淡出(`html[data-locked][data-hit="1"] #dl-lock{opacity:.95}`;**2026-11-17 起锁定时其余控件直接 display:none,不再淡化**)⚠️ **三轮返工史(勿重犯)**:①整窗无条件穿透 + 锁定态 `pointer-events:none` → 锁上后小窗自己的 🔒 点不到;②改在小窗内监听 mousemove 判位置,依赖 `setIgnoreMouseEvents(true,{forward:true})` 的转发 —— **该转发在 Windows 透明无边框窗上实测收不到**,先生装 1.1.3 后反馈「锁上后只能开主界面才能解锁」;③现版完全由主进程轮询判定,**不依赖任何事件转发**。浏览器 popup 无穿透能力,`data-hit` 恒为 1(控件常显常可点),**绝不禁用按钮**。状态唯一来源仍是主窗 `desktop-lyrics.js`(`locked` → `vmp.desktopLyrics.v1.locked`),协议 `{type:'lock'}`(主→小)/`{type:'toggle-lock'}`(小→主),快照带 `locked`(重开小窗自动回到锁定态;`openDesktopLyrics` 延迟 400ms 重下发)。Electron 侧:`preload.vmpShell.dlLock(bool)` → `ipcMain.on('dl:lock')` 启停轮询、`onDlHit(cb)` 收 `dl:hit`;小窗实例由 `did-create-window` 捕获存 `lyricsWindow`(**IPC 可能来自主窗,不能按 e.sender 反推**;主窗绝不穿透)。**view 里 `locked` 必须先 `let` 声明**(ES 模块严格模式,赋值未声明变量直接 ReferenceError,node --check 查不出来)。测试 S32 十一项
 - **桌词瘦身 + 当前句放大(2026-11-17 先生要求,截图定调)**:小窗只展示**当前句 / 译文 / 下一句**三行。①删掉顶栏 `#dl-title`(歌名)与页脚 `#dl-meta`(「歌名 - 歌手」)—— HTML 元素、view.js 的 `el.title`/`el.meta` 引用与两处 `textContent` 赋值、CSS 对应规则全清;`.dl-ctrls` 加 `margin-left:auto` 靠右,`.dl-current` 加 `margin-top:auto` + `.dl-next` 加 `margin-bottom:auto` 让三行整块垂直居中(旧的 `margin-top:auto` 在 `.dl-meta` 上,删了必须转移,否则歌词贴顶)②`--dl-cur-size: 20px → 24px`(放大 0.2 倍);**译文默认 16px(视觉面板可调 12–28)与下一句不跟着放大**(先生只要求当前句)③锁定态:`html[data-locked="1"] .dl-ctrls > :not(#dl-lock){display:none}` —— A−/A+/音量/✕ **隐藏且不可点**,只留 🔒;旧规则是整条控件栏 opacity .28 淡化(仍可点),已废;解锁后自动恢复。⚠️ **选择器必须带 `="1"`**:view.js 解锁是 `dataset.locked = '0'`(不是删属性),而 `html[data-locked]` 是「属性存在即匹配」→ 写成单属性选择器解锁后控件永远回不来(先生 2026-11-17 实测「解锁了功能呢」即此 bug;旧版 opacity 淡化同样一直生效,只是不明显)。S32 的「解锁:其余控件恢复显示」就是钉这条。⚠️ S23 两条字号断言因此改 `24px`。测试 S32 十一项
