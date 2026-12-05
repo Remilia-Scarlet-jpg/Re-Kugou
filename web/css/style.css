@@ -1620,6 +1620,7 @@ input[type="range"]:disabled { opacity: 0.35; cursor: default; }
   padding: 2px;
 }
 .wp-scene-item {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -1633,6 +1634,22 @@ input[type="range"]:disabled { opacity: 0.35; cursor: default; }
   overflow: hidden;
   text-align: left;
 }
+/* 类型角标:场景 / 视频混排出柜时一眼可分(2026-12) */
+.wp-scene-badge {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-style: normal;
+  line-height: 16px;
+  letter-spacing: 0.02em;
+  color: #e8ecef;
+  background: rgba(8, 9, 11, 0.72);
+  pointer-events: none;
+}
+.wp-scene-badge.wp-badge-video { color: #f4d28a; }
 .wp-scene-item img { display: block; width: 100%; aspect-ratio: 16 / 10; object-fit: cover; background: #12151a; }
 .wp-scene-item span { padding: 0 8px 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wp-scene-item:hover { background: rgba(0, 245, 212, 0.12); color: var(--text); box-shadow: 0 0 0 1px rgba(0, 245, 212, 0.35); }

@@ -237,16 +237,65 @@ async function bootstrap() {
 // 锁定时要对「小窗」这个 BrowserWindow 调 setIgnoreMouseEvents,而请求可能来自主窗
 // (锁上后小窗自己收不到点击)→ 必须持有实例引用,不能按 e.sender 反推。
 let lyricsWindow = null;
+
+// ---------- 置顶保活(2026-12-05 先生反馈「点击一下桌词它就沉到桌面」) ----------
+// 现象:桌词小窗本该压在所有应用之上,但点它一下之后就沉到别的窗口下面。
+// `alwaysOnTop: true` 只在创建那一刻写一次 WS_EX_TOPMOST(0x8)。之后窗口的 z-order 由系统
+// 在每次激活/焦点切换/穿透状态变更时重排,下面每一条都足以让它掉出置顶层:
+//   ① 点击小窗 → 焦点切换 → 系统重排激活窗口
+//   ② setIgnoreMouseEvents 切换(锁定态下每 60ms 就抖一次,见 applyDlIgnore)
+//   ③ 窗口移动/重绘(顶部手柄 app-region:drag 拖动走的是系统非客户区路径)
+//   ④ 别的程序抢置顶(播放器、输入法候选框、置顶工具等)
+// 隔离环境里 ①②③ 单独都复现不出来(实测 WS_EX_TOPMOST 位始终保留),说明触发者是
+// 组合条件或本机第三方软件,无法用"找到那一条"的方式根治 → 只能用**无条件周期断言**兜底:
+// 每 DL_TOP_MS 重设一次置顶。SetWindowPos(HWND_TOPMOST) 带 NOACTIVATE/NOZORDER 语义,
+// 不抢焦点、不改变尺寸,开销微秒级(实测),对任何未知的降级路径都有效。
+// ⚠️ 只调 setAlwaysOnTop,绝不用 moveTop():Windows 上 moveTop 是 SetWindowPos(HWND_TOP),
+//    会**清掉** WS_EX_TOPMOST,反而把窗口踢出置顶层(实测坑,勿加)。
+// ⚠️ 别拿 isAlwaysOnTop() 当判据:它读 Electron 自己的标志位,不是真正的 WS_EX_TOPMOST,
+//    OS 把窗口踢出置顶层时它照样返回 true(实测),用它做 if 条件 = 兜底永远不触发。
+const DL_TOP_MS = 400; // 400ms:人眼察觉不到一次重排的间隔,而 CPU 开销可忽略
+let dlTopTimer = null;
+
+function pinLyricsTop() {
+  if (!lyricsWindow || lyricsWindow.isDestroyed()) return;
+  // Windows 不分 level(macOS 才有 floating/screen-saver 分级),传 screen-saver 无害且语义明确
+  lyricsWindow.setAlwaysOnTop(true, 'screen-saver');
+}
+
+function stopDlTopWatch() {
+  if (dlTopTimer) { clearInterval(dlTopTimer); dlTopTimer = null; }
+}
+
+function startDlTopWatch() {
+  stopDlTopWatch();
+  dlTopTimer = setInterval(() => {
+    if (!lyricsWindow || lyricsWindow.isDestroyed()) return stopDlTopWatch();
+    if (!lyricsWindow.isVisible()) return; // 不可见时不必刷 z-order
+    pinLyricsTop();
+  }, DL_TOP_MS);
+}
+
 function installWindowOpenHandler(win) {
   win.webContents.on('did-create-window', (child, details) => {
     if (!/desktop-lyrics\.html/.test(details?.url || '')) return;
     lyricsWindow = child;
+    // 创建即抬到最高层(先做一次,别等第一个 400ms 周期)
+    child.setAlwaysOnTop(true, 'screen-saver');
+    // 状态变化时立刻补一次,缩短"沉下去 → 被拉回"的可见时间
+    for (const ev of ['focus', 'blur', 'show', 'move', 'restore']) child.on(ev, pinLyricsTop);
+    // 系统主动报告「不再是置顶」时立刻拉回(最直接的信号)
+    child.on('always-on-top-changed', (_e, onTop) => { if (!onTop) pinLyricsTop(); });
+    startDlTopWatch();
     if (dlLocked) startDlHitPoll(); // 重开小窗且仍处于锁定态 → 立刻恢复命中轮询
     child.on('closed', () => {
       if (lyricsWindow === child) lyricsWindow = null;
       stopDlHitPoll();
+      stopDlTopWatch();
     });
   });
+  // 主窗被激活/移动时顺手补一次(不能保证小窗跟着重排,但多一层保险,成本仅一次调用)
+  for (const ev of ['focus', 'restore', 'move', 'resize']) win.on(ev, pinLyricsTop);
   win.webContents.setWindowOpenHandler((details) => {
     if (!/^https?:\/\/(localhost|127\.0\.0\.1):3001\//.test(details.url)) {
       return { action: 'deny' }; // 只放行本应用页面
@@ -304,6 +353,9 @@ function applyDlIgnore(next) {
   if (dlIgnoring === next) return;
   dlIgnoring = next;
   lyricsWindow.setIgnoreMouseEvents(next, { forward: true });
+  // 切换穿透会改动窗口样式(WS_EX_TRANSPARENT / WS_EX_LAYERED),系统会顺带重排 z-order
+  // → 每次切换后补一次置顶断言(2026-12-05,「点击桌词就沉底」的通路之一)
+  pinLyricsTop();
   // 把「现在能不能点」推回小窗,供控制条淡入淡出(纯展示,判定已在这里完成)
   try { lyricsWindow.webContents.send('dl:hit', !next); } catch { /* 窗口正在销毁 */ }
 }

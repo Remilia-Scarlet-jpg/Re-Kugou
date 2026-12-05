@@ -40,7 +40,7 @@ const WE_INSTALL_MARKERS = [
   path.join('distribution', 'version.json'),
 ];
 
-const SCENE_KINDS = new Set(['scene']);
+const VIDEO_EXT_RE = /\.(mp4|webm|mkv|m4v|avi|mov)$/i;
 
 async function isDir(p) {
   try { return (await fsp.stat(p)).isDirectory(); } catch { return false; }
@@ -198,12 +198,29 @@ async function resolveSceneMain(dir, declared) {
   return names.length === 1 ? names[0] : null;
 }
 
+/** 视频主文件:声明值存在就用它,否则试目录里唯一的视频文件 */
+async function resolveVideoMain(dir, declared) {
+  if (declared) {
+    const abs = resolveInside(dir, declared);
+    if (abs && (await isFile(abs))) return declared;
+  }
+  let names;
+  try {
+    names = (await fsp.readdir(dir)).filter((n) => VIDEO_EXT_RE.test(n));
+  } catch {
+    return null;
+  }
+  return names.length === 1 ? names[0] : null;
+}
+
 const IMAGE_EXT_RE = /\.(jpe?g|png|webp|gif|bmp|avif)$/i;
 
 async function readProject(dir) {
   let raw;
   try {
-    raw = JSON.parse(await fsp.readFile(path.join(dir, 'project.json'), 'utf8'));
+    // 第三方上传的 project.json 可能带 UTF-8 BOM(Windows 记事本另存),JSON.parse 会直接抛
+    const text = (await fsp.readFile(path.join(dir, 'project.json'), 'utf8')).replace(/^\uFEFF/, '');
+    raw = JSON.parse(text);
   } catch {
     return null;
   }
@@ -212,7 +229,10 @@ async function readProject(dir) {
   const declaredFile = typeof raw.file === 'string' && raw.file ? raw.file : '';
   const type = declared || inferType(declaredFile);
   const title = typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : path.basename(dir);
-  const file = type === 'scene' ? await resolveSceneMain(dir, declaredFile) : (declaredFile || null);
+  // 场景 = .pkg/.json 主文件;视频 = 视频主文件(2026-12 起视频壁纸同柜展出)
+  const file = type === 'scene' ? await resolveSceneMain(dir, declaredFile)
+    : type === 'video' ? await resolveVideoMain(dir, declaredFile)
+    : (declaredFile || null);
   if (!file) return null; // 没有可渲染主文件的条目(缺 project.json 指向)一律丢弃
   const fileAbs = resolveInside(dir, file);
   if (!fileAbs) return null; // 声明越界 → 整条丢弃
@@ -234,7 +254,7 @@ async function readProject(dir) {
   return {
     id: path.basename(dir),
     title,
-    type: SCENE_KINDS.has(type) ? 'scene' : (type || 'scene'),
+    type: type || 'scene',
     file,
     preview,
     previewToken: previewAbs ? tokenOf(previewAbs) : '',

@@ -7,7 +7,8 @@
  * >100MB 落库前弹提示,落库后请求存储持久化(防浏览器回收);大文件绝不转 dataURL。
  * 场景:Wallpaper Engine 工坊场景(.pkg)由 iframe(/scene-wallpaper.html)里的 WebWallGL
  * 实时渲染 —— 独立文档独占一个 WebGL 上下文,切走时整块回收;资源经 /api/we/files 供给。
- * 配置 vmp.wallpaper.v1:{enabled,type:'none|image|video|scene',src|id|token,savedAt};
+ * 工坊视频:同一条 /api/we/files 链路(支持 Range)直接喂给 #wallpaper-video,不落 IndexedDB。
+ * 配置 vmp.wallpaper.v1:{enabled,type:'none|image|video|scene|wevideo',src|id|token|weFile,savedAt};
  * bgOpacity/bgZoom/bgBlur 订阅 fx.js → #wallpaper-layer CSS 变量。
  * 2D 回退模式壁纸被不透明 _bg 盖住 = 设计行为(不改 2D 引擎)。
  */
@@ -38,7 +39,6 @@ let mediaWasPlaying = false; // 生命周期挂起前视频是否在播(恢复�
 let sceneFrame = null;      // 场景壁纸 iframe(WebGL 上下文独立文档)
 let scenePoster = null;     // 场景壁纸首帧前的缩略图垫底(大 pkg 要下几十秒,别让用户看黑屏)
 let sceneItems = [];        // 最近一次扫描到的场景清单(画廊用)
-
 // ---------- 壁纸音量(部分壁纸自带声音) ----------
 // 规则:bgVolume = 0 即静音(默认 0,不打扰);bgDuck 开启时音乐一响壁纸自动让位;
 // 浏览器自动播放策略要求「带声播放」必须先有用户交互 → 首次交互前一律静音起步。
@@ -125,9 +125,9 @@ function idbCount() {
 // ---------- 媒体切换与配置 ----------
 function showMedia(type) {
   img.hidden = type !== 'image';
-  video.hidden = type !== 'video';
+  video.hidden = type !== 'video' && type !== 'wevideo';
   if (type !== 'scene' && sceneFrame) destroyScene(); // 切走场景壁纸:整块 WebGL 上下文回收
-  if (type !== 'video') {
+  if (type !== 'video' && type !== 'wevideo') {
     try { video.pause(); } catch { /* 未载源时 pause 可能抛错,忽略 */ }
   }
 }
@@ -208,6 +208,41 @@ function applyScene(item) {
   if (isHidden()) suspendMedia(); // 启动即最小化:别在后台跑 WebGL
 }
 
+// ---------- 工坊视频壁纸(Wallpaper Engine video 类型) ----------
+// 与本地「选择视频」的区别:源是 /api/we/files(支持 Range 的磁盘流),不落 IndexedDB ——
+// 工坊素材动辄几十上百 MB,复制一份进浏览器配额纯属浪费;文件在盘上就永远在,不必缓存。
+// 与场景壁纸共用同一个画廊入口与 token 围栏,只是渲染层换成 <video> 循环播放。
+function encodeRelPath(rel) {
+  return String(rel || '').split('/').filter(Boolean).map(encodeURIComponent).join('/');
+}
+/** 工坊视频的播放地址(token = 目录 base64url,weFile = 目录内相对路径) */
+function weVideoUrl(token, file) {
+  return `/api/we/files/${encodeURIComponent(String(token))}/${encodeRelPath(file)}`;
+}
+/** 应用一个工坊视频壁纸(画廊点击 / 启动恢复共用) */
+function applyWeVideo(item) {
+  if (!item || !item.token || !item.file) return;
+  destroyScene();
+  img.removeAttribute('src');
+  if (videoUrl) { URL.revokeObjectURL(videoUrl); videoUrl = ''; } // 切走本地视频:objectURL 不再需要
+  showMedia('wevideo');
+  video.muted = true; // 先静音起步(自动播放策略),起来后再按 fx 应用音量
+  video.src = weVideoUrl(item.token, item.file);
+  video.play().then(() => applyWallpaperAudio()).catch(() => { /* 策略拦截:静音待播,不报错 */ });
+  cfg = {
+    enabled: true,
+    type: 'wevideo',
+    token: String(item.token),
+    weFile: String(item.file),
+    title: item.title || '',
+    savedAt: Date.now(),
+  };
+  saveCfg();
+  setMarker('wevideo');
+  updateHint();
+  if (isHidden()) suspendMedia(); // 启动即最小化:别在后台解码
+}
+
 // ---------- 生命周期挂起/恢复(内存优化) ----------
 // 隐藏时:暂停 + 摘除 src + load() 释放解码器帧缓冲(视频壁纸的「线程休眠」,内存大头)。
 // 保留 objectURL 不 revoke:恢复时零 IDB 重读(大视频重读动辄数秒);压缩源 blob 由浏览器
@@ -215,7 +250,7 @@ function applyScene(item) {
 function suspendMedia() {
   if (!cfg.enabled) return;
   if (cfg.type === 'scene') { sceneCall('pause'); return; } // 场景壁纸:停 rAF,GPU 占用立刻下降
-  if (cfg.type !== 'video') return;
+  if (cfg.type !== 'video' && cfg.type !== 'wevideo') return;
   mediaWasPlaying = !video.paused && !video.ended;
   try { video.pause(); } catch { /* 未载源时 pause 可能抛错,忽略 */ }
   video.removeAttribute('src');
@@ -224,6 +259,15 @@ function suspendMedia() {
 function resumeMedia() {
   if (!cfg.enabled) return;
   if (cfg.type === 'scene') { sceneCall('resume'); return; }
+  if (cfg.type === 'wevideo') {
+    if (!video.getAttribute('src') && cfg.token && cfg.weFile) {
+      // 工坊视频:源在磁盘上,重建地址即可,不像本地视频那样要等 IDB 重读
+      video.src = weVideoUrl(cfg.token, cfg.weFile);
+      if (mediaWasPlaying) video.play().catch(() => {});
+      mediaWasPlaying = false;
+    }
+    return;
+  }
   if (cfg.type !== 'video' || !videoUrl) return;
   if (video.getAttribute('src') === videoUrl) return; // 未挂起过,已在播
   video.src = videoUrl;
@@ -239,6 +283,7 @@ function updateHint() {
   const d2 = window.__APP_STARFIELD_3D === '1' ? '' : ' · 2D 模式不可见';
   hintEl.textContent = cfg.type === 'image' ? `图片壁纸(WebP 压缩)${d2}`
     : cfg.type === 'video' ? `视频壁纸(IndexedDB)${d2}${volumeHint()}`
+    : cfg.type === 'wevideo' ? `视频壁纸${cfg.title ? ` · ${cfg.title}` : ''}(Wallpaper Engine)${d2}${volumeHint()}`
     : cfg.type === 'scene' ? `场景壁纸${cfg.title ? ` · ${cfg.title}` : ''}(Wallpaper Engine)${d2}`
     : `未设置${d2}`;
 }
@@ -399,12 +444,16 @@ async function restore() {
     // 场景壁纸:只存 token + 主文件相对路径,清单里重新拉缩略图;服务端不再有该目录就静默回未设置
     applyScene({ token: saved.token, src: saved.src, title: saved.title });
     return;
+  } else if (saved.type === 'wevideo' && saved.token && saved.weFile) {
+    // 工坊视频:同上只存 token + 相对路径;目录被删/移走时 video 静默失败(黑底),用户重选即可
+    applyWeVideo({ token: saved.token, file: saved.weFile, title: saved.title });
+    return;
   }
   setMarker('none');
 }
 
-// ---------- 场景壁纸画廊(视觉面板「壁纸文件」组入口) ----------
-// 107 个工坊项目一次渲染会卡:只列 scene 类型(约一半),缩略图 loading="lazy" 渐进加载。
+// ---------- 工坊壁纸画廊(视觉面板「壁纸文件」组入口) ----------
+// 107 个工坊项目一次渲染会卡:只列可渲染类型(scene .pkg + video),缩略图 lazy 渐进加载。
 function ensureSceneModal() {
   let modal = document.getElementById('wp-scene-modal');
   if (modal) return modal;
@@ -413,7 +462,7 @@ function ensureSceneModal() {
   modal.id = 'wp-scene-modal';
   modal.innerHTML =
     '<div class="login-box wp-picker">'
-    + '<div class="login-head"><span>场景壁纸 · Wallpaper Engine</span><button class="chip" id="wp-scene-close">✕</button></div>'
+    + '<div class="login-head"><span>Wallpaper Engine 壁纸</span><button class="chip" id="wp-scene-close">✕</button></div>'
     + '<div class="wp-picker-bar"><span id="wp-scene-status">正在扫描本机工坊…</span><button class="chip" id="wp-scene-refresh">刷新</button></div>'
     + '<div class="wp-scene-grid" id="wp-scene-grid"></div>'
     + '<div class="login-tip">只读取本机 Steam 工坊与本机项目的 project.json,不上传、不分发任何壁纸素材(版权归原作者)。</div>'
@@ -425,6 +474,16 @@ function ensureSceneModal() {
   modal.querySelector('#wp-scene-grid').addEventListener('click', (e) => {
     const btn = e.target.closest('.wp-scene-item');
     if (!btn) return;
+    if (btn.dataset.type === 'video') {
+      applyWeVideo({
+        token: btn.dataset.token,
+        file: btn.dataset.src,
+        title: btn.dataset.title,
+      });
+      closeScenePicker();
+      toast(`视频壁纸已启用:${btn.dataset.title || '未命名'}`);
+      return;
+    }
     applyScene({
       token: btn.dataset.token,
       src: btn.dataset.src,
@@ -443,6 +502,8 @@ function openScenePicker() {
   ensureSceneModal().classList.add('open');
   loadSceneList(false);
 }
+/** 可渲染的工坊类型:场景(.pkg)与视频(2026-12 起同柜展出) */
+const WE_LISTED_TYPES = new Set(['scene', 'video']);
 async function loadSceneList(force) {
   const modal = ensureSceneModal();
   const status = modal.querySelector('#wp-scene-status');
@@ -453,23 +514,29 @@ async function loadSceneList(force) {
     const r = await fetch(`/api/we/inventory${force ? '?refresh=1' : ''}`, { cache: 'no-store' });
     const data = await r.json();
     if (!data || !data.ok) throw new Error(data?.error || '扫描失败');
-    const scenes = (data.items || []).filter((it) => it.type === 'scene' && it.token && it.file);
-    sceneItems = scenes;
+    const items = (data.items || []).filter((it) => WE_LISTED_TYPES.has(it.type) && it.token && it.file);
+    const scenes = items.filter((it) => it.type === 'scene');
+    const videos = items.filter((it) => it.type === 'video');
+    sceneItems = items;
     window.__APP_WP_SCENE_COUNT = scenes.length; // 测试标记
-    if (!scenes.length) {
+    window.__APP_WP_VIDEO_COUNT = videos.length; // 测试标记
+    window.__APP_WP_ITEM_COUNT = items.length;   // 测试标记
+    if (!items.length) {
       status.textContent = data.found
-        ? '没有可用的场景壁纸(本机项目里没有 .pkg 场景)'
+        ? '没有可用的壁纸(本机项目里没有 .pkg 场景或视频)'
         : '没有找到 Wallpaper Engine(未检测到 Steam 工坊目录)';
       return;
     }
-    const extra = Math.max(0, (data.total || 0) - scenes.length);
-    status.textContent = `共 ${scenes.length} 个场景壁纸${extra ? `(另有 ${extra} 个视频/网页项目未列出)` : ''}`;
+    const extra = Math.max(0, (data.total || 0) - items.length);
+    status.textContent = `共 ${items.length} 个壁纸(场景 ${scenes.length} · 视频 ${videos.length})`
+      + (extra ? `(另有 ${extra} 个网页/图片项目未列出)` : '');
     const frag = document.createDocumentFragment();
-    for (const it of scenes) {
+    for (const it of items) {
       const b = document.createElement('button');
       b.className = 'wp-scene-item';
       b.dataset.token = it.token;
       b.dataset.src = it.file;
+      b.dataset.type = it.type;
       b.dataset.title = it.title || '';
       b.dataset.preview = it.previewToken ? `/api/we/preview/${it.previewToken}` : '';
       b.title = it.title || '';
@@ -479,7 +546,10 @@ async function loadSceneList(force) {
       if (it.previewToken) im.src = `/api/we/preview/${it.previewToken}`;
       const cap = document.createElement('span');
       cap.textContent = it.title || it.id;
-      b.append(im, cap);
+      const badge = document.createElement('i');
+      badge.className = `wp-scene-badge wp-badge-${it.type}`;
+      badge.textContent = it.type === 'video' ? '视频' : '场景';
+      b.append(im, badge, cap);
       frag.appendChild(b);
     }
     grid.appendChild(frag);
@@ -493,6 +563,18 @@ function sceneState() {
   let inner = null;
   try { inner = sceneFrame.contentWindow?.__wp?.state?.() || null; } catch { inner = null; }
   return { present: true, src: sceneFrame.src, phase: inner?.phase || 'loading', paused: !!inner?.paused, fps: inner?.fps || 0, error: inner?.error || '' };
+}
+/** 工坊视频壁纸状态(测试/诊断用):元素 src / 解出时长 / 是否在播 */
+function weVideoState() {
+  return {
+    active: cfg.type === 'wevideo',
+    src: video.getAttribute('src') || '',
+    paused: video.paused,
+    muted: video.muted,
+    duration: Number.isFinite(video.duration) ? video.duration : 0,
+    readyState: video.readyState,
+    title: cfg.title || '',
+  };
 }
 
 // ---------- 视觉面板文件区 ----------
@@ -533,7 +615,7 @@ function renderSection(rootEl) {
   };
   mkBtn('wp-pick-image', '选择图片').addEventListener('click', () => pick('image/*', handleImageFile));
   mkBtn('wp-pick-video', '选择视频').addEventListener('click', () => pick('video/*', handleVideoFile));
-  mkBtn('wp-scene-pick', '场景壁纸…').addEventListener('click', openScenePicker);
+  mkBtn('wp-scene-pick', '壁纸库…').addEventListener('click', openScenePicker);
   mkBtn('wp-clear', '清除').addEventListener('click', clearWallpaper);
   g.append(title, row, fileInp, hint);
   groupsEl.appendChild(g);
@@ -577,6 +659,6 @@ function applyCssVars() {
 // CDP 测试入口(页面内合成 File/Blob 走完整管线)+ 状态标记
 window.__APP_WALLPAPER = 'none';
 window.__APP_WALLPAPER_MAX_VIDEO = MAX_VIDEO_BYTES; // 测试钩子:调小可测超限拒绝路径
-window.__APP_WALLPAPER_API = { handleImageFile, handleVideoFile, applyVideoBlob, clearWallpaper, idbCount, setSaveHook: (fn) => { onVideoAccepted = fn; }, applyScene, sceneState, openScenePicker };
+window.__APP_WALLPAPER_API = { handleImageFile, handleVideoFile, applyVideoBlob, clearWallpaper, idbCount, setSaveHook: (fn) => { onVideoAccepted = fn; }, applyScene, sceneState, openScenePicker, applyWeVideo, weVideoState, loadSceneList };
 // 壁纸音量测试钩子:state 读取当前生效值,unlock 模拟「首次用户交互」(合成 click 不算用户手势)
 window.__APP_WP_AUDIO_API = { state: audioState, apply: applyWallpaperAudio, unlock: unlockWallpaperAudio };

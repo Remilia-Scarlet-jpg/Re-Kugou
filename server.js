@@ -895,7 +895,10 @@ const WE_MIME = {
   '.webp': 'image/webp',
   '.bmp': 'image/bmp',
   '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
   '.webm': 'video/webm',
+  '.mkv': 'video/x-matroska',
+  '.mov': 'video/quicktime',
   '.mp3': 'audio/mpeg',
   '.ogg': 'audio/ogg',
   '.wav': 'audio/wav',
@@ -962,6 +965,7 @@ async function weInventory(res, force) {
     libraries: info.libraries.map((p) => path.basename(p)),
     total: items.length,
     sceneCount: items.filter((i) => i.type === 'scene').length,
+    videoCount: items.filter((i) => i.type === 'video').length,
     items,
   };
   weScanCache.t = Date.now();

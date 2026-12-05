@@ -151,6 +151,8 @@ async function newTarget() {
   const chrome = USE_EXISTING ? null : spawn(CHROME, [
     '--headless=new', '--disable-gpu', '--mute-audio',
     '--autoplay-policy=no-user-gesture-required', '--disable-popup-blocking',
+    // Chrome/Edge 111+ 会校验 DevTools WebSocket 的 Origin,不放开时 Node 侧握手被拒(ws connect failed)
+    '--remote-allow-origins=*',
     '--window-size=1600,900',
     `--remote-debugging-port=${DEBUG_PORT}`,
     `--user-data-dir=${userDataDir}`,
@@ -161,8 +163,28 @@ async function newTarget() {
   try {
     await waitDebugPort();
     const target = await newTarget();
-    ws = new WebSocket(target.webSocketDebuggerUrl);
-    await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(new Error('ws connect failed')); });
+    // 握手在部分沙箱/杀软环境下会间歇失败(连接被重置后浏览器侧 target 仍在),
+    // 用同一 target 重试而不是直接判定整轮失败;每次失败都换一条新连接。
+    const connectWs = async (url, tries = 6) => {
+      let lastErr = null;
+      for (let i = 0; i < tries; i++) {
+        const sock = new WebSocket(url);
+        const ok = await new Promise((res) => {
+          let settled = false;
+          const done = (v) => { if (!settled) { settled = true; res(v); } };
+          sock.onopen = () => done(true);
+          sock.onerror = () => done(false);
+          sock.onclose = () => done(false);
+          setTimeout(() => done(false), 5000);
+        });
+        if (ok) return sock;
+        lastErr = new Error(`ws connect failed (attempt ${i + 1}/${tries})`);
+        try { sock.close(); } catch {}
+        await sleep(600);
+      }
+      throw lastErr || new Error('ws connect failed');
+    };
+    ws = await connectWs(target.webSocketDebuggerUrl);
     const cdp = new CDP(ws);
     await cdp.send('Runtime.enable');
     await cdp.send('Log.enable');
@@ -2349,9 +2371,9 @@ async function newTarget() {
         JSON.stringify({ scope, restored }));
     });
 
-    // S45 场景壁纸(Wallpaper Engine .pkg,2026-11 接入):视觉面板「壁纸文件」组新增「场景壁纸…」
-    // 入口 → 画廊(缩略图网格)→ 点选后用 iframe(/scene-wallpaper.html)+ WebWallGL 实时渲染;
-    // 隐藏窗口暂停、清除后 iframe 整块回收。本机没装 WE 时跳过(不伪造通过)。
+    // S45 场景壁纸(Wallpaper Engine .pkg,2026-11 接入):视觉面板「壁纸文件」组点「壁纸库…」
+    // 入口 → 画廊(缩略图网格,2026-12 起与工坊视频混排)→ 点选场景后用 iframe(/scene-wallpaper.html)
+    // + WebWallGL 实时渲染;隐藏窗口暂停、清除后 iframe 整块回收。本机没装 WE 时跳过(不伪造通过)。
     await step('S45', async () => {
       const inv = await ev(`fetch('/api/we/inventory').then(r=>r.json())
         .then(d=>({ok:d.ok,found:!!d.found,sceneCount:(d.items||[]).filter(i=>i.type==='scene').length,first:(d.items||[]).find(i=>i.type==='scene')||null}))`);
@@ -2376,8 +2398,9 @@ async function newTarget() {
         JSON.stringify({ entry, opened, grid, ...gridInfo }));
 
       // 点第一张 → 应用;iframe 的出现是配置落盘的直接证据
-      const clicked = await ev(`(()=>{const b=document.querySelector('#wp-scene-grid .wp-scene-item');
-        if(!b) return null; const t=b.dataset.title; b.click(); return t;})()`);
+      // 点第一张场景(画廊自 2026-12 起场景/视频混排,必须按类型选,否则可能点到视频)
+      const clicked = await ev(`(()=>{const b=[...document.querySelectorAll('#wp-scene-grid .wp-scene-item')]
+        .find(x=>x.dataset.type==='scene'); if(!b) return null; const t=b.dataset.title; b.click(); return t;})()`);
       const hasFrame = await poll("!!document.querySelector('.wallpaper-scene')", 8000, 300);
       const frameInfo = await ev(`(()=>{const f=document.querySelector('.wallpaper-scene');
         return f ? { src:f.getAttribute('src')||'', inLayer:!!f.closest('#wallpaper-layer'),
@@ -2408,6 +2431,84 @@ async function newTarget() {
       check('S45 生命周期暂停/恢复 + 清除后 iframe 回收',
         paused === true && resumed === true && cleared === true && after.iframe === false,
         JSON.stringify({ paused, resumed, cleared, after }));
+    });
+
+    // S49 工坊视频壁纸(2026-12 接入):Wallpaper Engine 视频类 project.json 与场景同柜展出。
+    // ① 清单 video 条目带 token/file ② 画廊混排 + 「视频」角标 ③ 点选 → #wallpaper-video
+    // src 指向 /api/we/files(Range)、配置落盘 type=wevideo ④ 真解码 ⑤ 生命周期挂起/恢复 ⑥ 清除回收
+    await step('S49', async () => {
+      const inv = await ev(`fetch('/api/we/inventory').then(r=>r.json())
+        .then(d=>({ok:d.ok,found:!!d.found,
+                   videoCount:(d.items||[]).filter(i=>i.type==='video').length,
+                   sceneCount:(d.items||[]).filter(i=>i.type==='scene').length,
+                   first:(d.items||[]).find(i=>i.type==='video')||null}))`);
+      if (!inv?.ok || !inv.videoCount) {
+        console.log(`SKIP  S49 工坊视频壁纸(本机未检测到视频项目:${JSON.stringify(inv)})`);
+        return;
+      }
+      check('S49 清单:视频项目带目录 token + 主文件相对路径(与场景同一围栏)',
+        !!inv.first?.token && !!inv.first?.file && /\.(mp4|webm|mkv|m4v|mov)$/i.test(inv.first.file),
+        JSON.stringify({ title: inv.first?.title, file: inv.first?.file, hasToken: !!inv.first?.token }));
+
+      await openDrawer();
+      await ev("document.querySelector('.drawer-tab-btn[data-tab=visual]').click()");
+      await poll("!document.getElementById('visual-pane').hidden", 3000);
+      await ev("document.getElementById('wp-scene-pick')?.click()");
+      await poll("document.getElementById('wp-scene-modal')?.classList.contains('open')===true", 6000, 300);
+      const grid = await poll("document.querySelectorAll('#wp-scene-grid .wp-scene-item').length>0", 20000, 500);
+      const mix = await ev(`(()=>{
+        const items=[...document.querySelectorAll('#wp-scene-grid .wp-scene-item')];
+        const vids=items.filter(b=>b.dataset.type==='video');
+        return { n:items.length, vids:vids.length,
+                 scenes:items.filter(b=>b.dataset.type==='scene').length,
+                 badge:vids[0]?.querySelector('.wp-scene-badge')?.textContent||'',
+                 img:vids.filter(b=>b.querySelector('img')?.getAttribute('src')).length,
+                 status:document.getElementById('wp-scene-status')?.textContent||'' };
+      })()`);
+      check('S49 画廊:场景与视频混排、视频条目带「视频」角标与缩略图',
+        grid === true && mix.n > 0 && mix.vids > 0 && mix.badge === '视频'
+        && /视频 \d+/.test(mix.status), JSON.stringify(mix));
+
+      // 点选第一个视频条目 → <video> 拿 /api/we/files 地址,配置落盘
+      const picked = await ev(`(()=>{const b=[...document.querySelectorAll('#wp-scene-grid .wp-scene-item')]
+        .find(x=>x.dataset.type==='video'); if(!b) return null; const t=b.dataset.title; b.click(); return t;})()`);
+      const attached = await poll(`(()=>{const v=document.getElementById('wallpaper-video');
+        return !v.hidden && /^\\/api\\/we\\/files\\//.test(v.getAttribute('src')||'');})()`, 8000, 300);
+      const vInfo = await ev(`(()=>{const v=document.getElementById('wallpaper-video');
+        return { src:v.getAttribute('src')||'', hidden:v.hidden, muted:v.muted,
+                 inLayer:!!v.closest('#wallpaper-layer'),
+                 cfg:JSON.parse(localStorage.getItem('vmp.wallpaper.v1')||'{}'),
+                 marker:window.__APP_WALLPAPER||'' };})()`);
+      check('S49 套用:视频元素接管壁纸层、src 指向 /api/we/files、配置落盘 wevideo',
+        attached === true && vInfo.inLayer === true && vInfo.muted === true
+        && vInfo.cfg.type === 'wevideo' && vInfo.marker === 'wevideo'
+        && vInfo.cfg.token && vInfo.cfg.weFile && vInfo.cfg.weFile === inv.first.file,
+        JSON.stringify({ picked, ...vInfo, cfg: { type: vInfo.cfg.type, weFile: vInfo.cfg.weFile } }));
+
+      // 真解码:readyState 够 + duration > 0(Range 流能一直播,不是一张静态封面)
+      const decoded = await poll(`(()=>{const v=document.getElementById('wallpaper-video');
+        return v.readyState>=1 && Number.isFinite(v.duration) && v.duration>0;})()`, 30000, 500);
+      const dur = await ev("(()=>{const v=document.getElementById('wallpaper-video');return {d:v.duration,rs:v.readyState,paused:v.paused};})()");
+      check('S49 解码:视频元数据可读且时长 > 0(按需 Range 拉流)',
+        decoded === true && dur?.d > 0, JSON.stringify(dur));
+
+      // 生命周期:隐藏 → 暂停并摘 src 释放解码器;恢复 → 重建 src
+      await ev('window.__APP_LIFECYCLE_API?.hide?.()');
+      const suspended = await poll(`(()=>{const v=document.getElementById('wallpaper-video');
+        return v.paused && !v.getAttribute('src');})()`, 6000, 300);
+      await ev('window.__APP_LIFECYCLE_API?.show?.()');
+      const resumed = await poll(`(()=>{const v=document.getElementById('wallpaper-video');
+        return /^\\/api\\/we\\/files\\//.test(v.getAttribute('src')||'');})()`, 10000, 300);
+      check('S49 生命周期:隐藏挂起(暂停+摘 src)、恢复重建地址',
+        suspended === true && resumed === true, `suspended=${suspended} resumed=${resumed}`);
+
+      // 清除 → src 摘除、配置回 none
+      await ev('window.__APP_WALLPAPER_API.clearWallpaper()');
+      const cleared = await poll("!document.getElementById('wallpaper-video').getAttribute('src')", 4000, 300);
+      const after = await ev(`({ marker:window.__APP_WALLPAPER||'',
+        type:JSON.parse(localStorage.getItem('vmp.wallpaper.v1')||'{}').type||'' })`);
+      check('S49 清除:视频源释放、配置回 none',
+        cleared === true && after.type === 'none', JSON.stringify(after));
     });
 
     // S46 抽屉标签收纳 + 导航归属(2026-11-25 先生要求「优化抽屉 UI 与跳转逻辑」):
