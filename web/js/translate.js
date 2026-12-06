@@ -85,8 +85,13 @@ export function clearCached(hash) {
 export async function translateLines(song, lines) {
   const texts = (lines || []).map((t) => String(t || ''));
   if (!texts.length) return { ok: false, reason: 'empty' };
-  // 缓存键与歌词视图保持一致:酷狗 hash / 网易云 n:<id>(网易云曲目 hash 恒空)
-  const key = song?.source === 'netease' && song.id != null ? `n:${song.id}` : song?.hash;
+  // 缓存键与歌词视图保持一致:酷狗 hash / 网易云 n:<id> / QQ q:<songmid>(后两者 hash 恒空)
+  const key =
+    song?.source === 'netease' && song.id != null
+      ? `n:${song.id}`
+      : song?.source === 'qq' && song.id != null
+        ? `q:${song.id}`
+        : song?.hash;
   const cached = getCached(key);
   if (cached && cached.length >= texts.length) {
     return { ok: true, translations: cached.slice(0, texts.length), cached: true };

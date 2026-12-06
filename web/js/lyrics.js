@@ -3,6 +3,7 @@
  */
 import * as api from './api.js';
 import * as netease from './netease.js';
+import * as qq from './qq.js';
 import { isTransOn, needsTranslation, translateLines } from './translate.js';
 import { escapeHtml } from './utils.js';
 
@@ -162,9 +163,11 @@ export class LyricsView {
 
   /** 切歌时加载;失败静默降级为「暂无歌词」 */
   async loadFor(song) {
-    // 切歌守卫键:酷狗用 hash,网易云用 n:<id>(其 hash 为空,不能拿空串当键)
+    // 切歌守卫键:酷狗用 hash,网易云用 n:<id>,QQ 用 q:<songmid>(后两者 hash 为空)
     const key = song
-      ? song.hash || (song.source === 'netease' && song.id != null ? `n:${song.id}` : null)
+      ? song.hash ||
+        (song.source === 'netease' && song.id != null ? `n:${song.id}` : null) ||
+        (song.source === 'qq' && song.id != null ? `q:${song.id}` : null)
       : null;
     this.songHash = key;
     this.song = song || null;
@@ -183,6 +186,14 @@ export class LyricsView {
       try {
         const r = await netease.getNeteaseLyric(song.id);
         lyric = r.lyric ? (r.tlyric ? `${r.lyric}\n${r.tlyric}` : r.lyric) : '';
+      } catch {
+        lyric = '';
+      }
+    } else if (song.source === 'qq' && song.id != null) {
+      // QQ 音乐:接口有 trans 字段但实测恒为空(4 首外文歌全 0B),有就拼上,没有就走 AI 翻译
+      try {
+        const r = await qq.getQqLyric(song.id);
+        lyric = r.lyric ? (r.trans ? `${r.lyric}\n${r.trans}` : r.lyric) : '';
       } catch {
         lyric = '';
       }

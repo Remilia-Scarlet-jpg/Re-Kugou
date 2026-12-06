@@ -9,6 +9,7 @@
  */
 import * as api from './api.js';
 import * as netease from './netease.js';
+import * as qq from './qq.js';
 import * as localMusic from './local-music.js';
 import { CONFIG } from './config.js';
 import { clamp, debounce } from './utils.js';
@@ -275,9 +276,9 @@ class Player {
     return this.setQueueOrder(order);
   }
 
-  /** 预取某首歌的播放地址(后台,失败静默);传 song 对象(_resolveWithCache 读 hash 或网易云 id) */
+  /** 预取某首歌的播放地址(后台,失败静默);传 song 对象(_resolveWithCache 读 hash 或平台 id) */
   prefetch(song) {
-    if (!song?.hash && !(song?.source === 'netease' && song.id != null)) return;
+    if (!song?.hash && !(song?.source === 'netease' && song.id != null) && !(song?.source === 'qq' && song.id != null)) return;
     this._resolveWithCache(song).catch(() => {});
   }
 
@@ -366,7 +367,7 @@ class Player {
   // ---------- 核心:解析 URL 并播放 ----------
   async _playIndex(i) {
     const song = this.queue[i];
-    if (!song || (!song.hash && !song.localId && !(song.source === 'netease' && song.id != null))) return;
+    if (!song || (!song.hash && !song.localId && !(song.source === 'netease' && song.id != null) && !(song.source === 'qq' && song.id != null))) return;
 
     const token = ++this._token; // 一切异步步骤之前的竞态守卫
     this._ensureGraph(); // 惰性构建 Web Audio 管线(须在用户手势栈内,同步部分立即执行)
@@ -439,9 +440,14 @@ class Player {
     }
   }
 
-  /** 带 TTL 缓存的 URL 解析(双平台);返回 {urls, reason?, freeTrialEnd?} */
+  /** 带 TTL 缓存的 URL 解析(三平台);返回 {urls, reason?, freeTrialEnd?} */
   async _resolveWithCache(song) {
-    const key = song?.source === 'netease' ? `n:${song.id}` : `k:${song?.hash || ''}`;
+    const key =
+      song?.source === 'netease'
+        ? `n:${song.id}`
+        : song?.source === 'qq'
+          ? `q:${song.id}`
+          : `k:${song?.hash || ''}`;
     const cached = this._urlCache.get(key);
     if (cached && Date.now() - cached.at < URL_CACHE_TTL) return cached;
     const r = await api.resolveSongUrlForPlay(song);
@@ -465,6 +471,10 @@ class Player {
     if (song?.source === 'netease') {
       if (!netease.hasNeteaseLogin()) return '网易云 VIP 歌曲:请先在登录弹窗登录网易云账号';
       return '网易云 VIP 歌曲:当前账号没有 VIP 权益,无法播放';
+    }
+    if (song?.source === 'qq') {
+      if (!qq.hasQqLogin()) return 'QQ 音乐付费歌曲:请先在登录弹窗登录 QQ 音乐(需绿钻)';
+      return 'QQ 音乐付费歌曲:当前账号没有绿钻权益,无法播放';
     }
     return '播放失败,该歌曲可能为VIP或已下架';
   }

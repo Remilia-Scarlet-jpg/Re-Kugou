@@ -109,7 +109,33 @@ for (const key of Object.keys(ncmPkgs)) {
 }
 console.log(`[stage] netease deps: ${ncmCopied} packages copied, ${ncmSkipped} not installed (dev/optional)`);
 
-// ---------- 5. 报告 ----------
+// ---------- 5. QQ 音乐 API staging(三平台接入 2026-12) ----------
+// qq-api 没有 package-lock(仓库只带 yarn.lock),所以按 node_modules 实际内容复制:
+// 它的依赖树是平的(npm install --omit=dev 装在根 node_modules),逐层复制即可。
+const QQ_DIR = path.join(ROOT, 'tools', 'qq-api');
+const DST_QQ = path.join(STAGE, 'qq-api');
+fs.mkdirSync(DST_QQ, { recursive: true });
+for (const name of ['app.js', 'package.json']) {
+  copyFile(path.join(QQ_DIR, name), path.join(DST_QQ, name));
+}
+// bin/www 是真正的入口(自己 createServer + 读 PORT),必须保留可执行结构
+copyDir(path.join(QQ_DIR, 'bin'), path.join(DST_QQ, 'bin'));
+for (const name of ['routes', 'util', 'views', 'public', 'data']) {
+  copyDir(path.join(QQ_DIR, name), path.join(DST_QQ, name));
+}
+// 依赖:qq-api 无 lockfile,直接整体复制 node_modules(17.5MB,体量与网易云相当)
+const qqDeps = path.join(QQ_DIR, 'node_modules');
+if (!fs.existsSync(qqDeps)) {
+  console.warn('[stage] qq-api/node_modules 不存在 —— 先在 tools/qq-api 跑 npm install --omit=dev');
+} else {
+  copyDir(qqDeps, path.join(DST_QQ, 'node_modules'));
+}
+// 运行期不该带 .git / docs / test(RAM 与体积都省)
+for (const drop of ['.git', 'docs', 'test', 'node_modules/.cache']) {
+  fs.rmSync(path.join(DST_QQ, drop), { recursive: true, force: true });
+}
+
+// ---------- 6. 报告 ----------
 function dirSize(dir) {
   let size = 0;
   (function total(d) {
@@ -124,10 +150,11 @@ function dirSize(dir) {
 }
 const mb = (dirSize(DST_API) / 1048576).toFixed(1);
 const mbNcm = (dirSize(DST_NCM) / 1048576).toFixed(1);
+const mbQq = (dirSize(DST_QQ) / 1048576).toFixed(1);
 const hasDev = ['@rolldown', '@oxc-project', 'typescript'].filter((n) =>
   fs.existsSync(path.join(DST_API, 'node_modules', ...n.split('/')))
 );
 console.log(
-  `[stage] build/staging ready: api ${mb} MB / ${seen.size} packages, netease ${mbNcm} MB / ${ncmCopied} packages` +
+  `[stage] build/staging ready: api ${mb} MB / ${seen.size} packages, netease ${mbNcm} MB / ${ncmCopied} packages, qq ${mbQq} MB` +
   (hasDev.length ? `  WARN dev deps present: ${hasDev.join(', ')}` : '  (no dev deps)')
 );

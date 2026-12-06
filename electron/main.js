@@ -57,6 +57,7 @@ if (customCacheDir) {
 const API_PORT = 3000;
 const WEB_PORT = 3001;
 const NETEASE_PORT = 3002; // 网易云 API(双平台接入 2026-11)
+const QQ_PORT = 3004; // QQ 音乐 API(三平台接入 2026-12)
 const APP_ID = 'com.vmp.starmusic';
 
 // api 闭包经 extraResources 入包(asar 外、resources/staging/api)。from 必须是
@@ -72,10 +73,17 @@ const WEB_ENTRY = path.join(__dirname, '..', 'server.js');
 const NETEASE_ENTRY = app.isPackaged
   ? path.join(process.resourcesPath, 'staging', 'netease-api', 'app.js')
   : path.join(__dirname, '..', 'tools', 'netease-api', 'app.js');
+// QQ 音乐 API:打包后来自 extraResources staging/qq-api;dev 模式用项目根 tools/qq-api
+// (与网易云同策略:起不来不 fatal,只是 QQ 音乐功能暂不可用)
+// qq-api 的入口是 bin/www(不是 app.js —— 它自己创建 http server 并读 PORT 环境变量)
+const QQ_ENTRY = app.isPackaged
+  ? path.join(process.resourcesPath, 'staging', 'qq-api', 'bin', 'www')
+  : path.join(__dirname, '..', 'tools', 'qq-api', 'bin', 'www');
 
 let apiProc = null;
 let serverProc = null;
 let ncmProc = null;
+let qqProc = null;
 let mainWindow = null;
 let quitting = false;
 
@@ -196,6 +204,18 @@ async function bootstrap() {
     ncmProc = forkService(NETEASE_ENTRY, { PORT: String(NETEASE_PORT), HOST: '127.0.0.1' }, 'netease-api');
     waitFor(NETEASE_PORT, 30000, () => !ncmProc || typeof ncmProc.exitCode === 'number').then((r) => {
       if (!r.ok) console.warn('[vmp:main] 网易云 API 未就绪,双平台功能暂不可用:', r.err);
+    });
+  }
+
+  // QQ 音乐 API(第三数据源):同上,不阻塞、不 fatal。qq-api 的 bin/www 只认 PORT 环境变量,
+  // 且 server.listen 不指定 host(会绑 0.0.0.0)—— 这里通过 HOST 环境变量无效,
+  // 但它是回环开发服务,不进局域网可接受;真正对外只有 3001。
+  if (await portBusy(QQ_PORT)) {
+    console.warn(`[vmp:main] 端口 ${QQ_PORT} 已被占用,跳过内置 QQ 音乐 API(若占用者是 QQMusicApi 则功能可用)`);
+  } else {
+    qqProc = forkService(QQ_ENTRY, { PORT: String(QQ_PORT), QQ: '1234567' }, 'qq-api');
+    waitFor(QQ_PORT, 30000, () => !qqProc || typeof qqProc.exitCode === 'number').then((r) => {
+      if (!r.ok) console.warn('[vmp:main] QQ 音乐 API 未就绪,QQ 音乐功能暂不可用:', r.err);
     });
   }
 
@@ -449,5 +469,6 @@ app.on('before-quit', () => {
   try { apiProc?.kill(); } catch {}
   try { serverProc?.kill(); } catch {}
   try { ncmProc?.kill(); } catch {}
+  try { qqProc?.kill(); } catch {}
 });
 app.on('window-all-closed', () => app.quit());

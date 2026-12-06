@@ -33,6 +33,7 @@ export function loadQueue() {
       (s) => s && typeof s.name === 'string' &&
         ((typeof s.hash === 'string' && s.hash) ||
          (s.source === 'netease' && Number.isFinite(s.id)) ||
+         (s.source === 'qq' && typeof s.id === 'string' && s.id) ||
          (typeof s.localId === 'string' && s.localId))
     );
     if (!items.length) return null;

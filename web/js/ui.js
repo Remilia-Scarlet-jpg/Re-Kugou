@@ -4,18 +4,24 @@
  */
 import * as api from './api.js';
 import * as netease from './netease.js';
+import * as qq from './qq.js';
 import { player } from './player.js';
 import { LyricsView, findLineIndex } from './lyrics.js';
 import * as localMusic from './local-music.js';
-import { searchAcrossPlatforms, getPrimarySource, setPrimarySource, isSourceLoggedIn, sourceLabel } from './multi-source.js';
+import { searchAcrossPlatforms, sourceLabel } from './multi-source.js';
 import { fixImgUrl, formatTime, escapeHtml, PLACEHOLDER_IMG } from './utils.js';
 import { isTransOn, setTransOn, getKeyStatus, saveKey, clearKey, persistKey } from './translate.js';
 import { initSettingsPane, refreshSettings } from './settings.js';
 
 const $ = (id) => document.getElementById(id);
 
-/** 队列曲目唯一键:网易云 n:<id> / 在线歌 hash / 本地歌 localId */
-const songKey = (s) => (s?.source === 'netease' && s?.id != null ? `n:${s.id}` : s?.hash || s?.localId || '');
+/** 队列曲目唯一键:网易云 n:<id> / QQ q:<songmid> / 在线歌 hash / 本地歌 localId */
+const songKey = (s) =>
+  s?.source === 'netease' && s?.id != null
+    ? `n:${s.id}`
+    : s?.source === 'qq' && s?.id != null
+      ? `q:${s.id}`
+      : s?.hash || s?.localId || '';
 
 const el = {
   main: $('main'),
@@ -57,6 +63,7 @@ const el = {
   loginTip: $('login-tip'),
   loginTabKugou: $('login-tab-kugou'),
   loginTabNetease: $('login-tab-netease'),
+  loginTabQq: $('login-tab-qq'),
   qrImg: $('qr-img'),
   qrStatus: $('qr-status'),
   rightDrawer: $('right-drawer'),
@@ -67,6 +74,7 @@ const el = {
   drawerUserSub: $('drawer-user-sub'),
   loginKugouBtn: $('login-kugou-btn'),
   loginNeteaseBtn: $('login-netease-btn'),
+  loginQqBtn: $('login-qq-btn'),
   browsePane: $('browse-pane'),
   queuePane: $('queue-pane'),
   queueView: $('queue-view'),
@@ -206,9 +214,10 @@ const emptyBox = (msg) => `<div class="state-box">${escapeHtml(msg)}</div>`;
 /** 来源角标:在线歌曲行/搜索卡片共用;本地歌与未知来源不显示 */
 function srcTag(song) {
   if (!song || song.local) return '';
-  const isNe = song.source === 'netease';
-  const label = isNe ? '网易云' : song.source === 'kugou' ? '酷狗' : '';
-  return label ? `<span class="src-tag ${isNe ? 'src-netease' : 'src-kugou'}">${label}</span>` : '';
+  const src = song.source;
+  const label = src === 'netease' ? '网易云' : src === 'qq' ? 'QQ音乐' : src === 'kugou' ? '酷狗' : '';
+  if (!label) return '';
+  return `<span class="src-tag src-${src}">${label}</span>`;
 }
 
 // ---------- 歌曲展示模式:列表行 / 卡片网格(2026-12 先生要求,全站歌曲区都能切) ----------
@@ -540,9 +549,13 @@ function overlayOpen(html) {
   return { ov, menu, close };
 }
 
-/** 把一首歌(本地/在线/网易云)加入本地歌单:弹层选歌单或新建 */
+/** 把一首歌(本地/在线/网易云/QQ)加入本地歌单:弹层选歌单或新建 */
 function showAddToPlaylistUI(song) {
-  if (!song || (!song.hash && !song.localId && !(song.source === 'netease' && song.id != null))) return;
+  if (
+    !song ||
+    (!song.hash && !song.localId && !(song.source === 'netease' && song.id != null) && !(song.source === 'qq' && song.id != null))
+  )
+    return;
   const lists = localMusic.getPlaylists();
   const rows = lists.length
     ? lists.map((pl) => {
@@ -890,15 +903,21 @@ async function renderSongSearch(keyword) {
   }
   el.main.innerHTML = `<div class="view-title">${title}</div>` + loadingBox();
   try {
-    // 双平台搜索:主平台相关结果不够才去另一平台补搜(策略见 multi-source.js)
+    // 三平台搜索:主平台相关结果不够才去其它平台补搜(策略见 multi-source.js)
     const r = await searchAcrossPlatforms(keyword);
     const songs = r.songs;
     if (!songs.length) {
       el.main.innerHTML = `<div class="view-title">${title}</div>` + emptyBox('未找到相关歌曲,换个关键词试试');
       return;
     }
+    // 补搜提示:说清「从哪些平台补的」,不再写死「两个平台」
+    const others = (r.tried || []).filter((s) => s !== r.primary).map(sourceLabel);
     const srcHint = r.usedSecondary
-      ? `<div class="search-src-hint">${r.fromFallback ? `主平台无相关结果,已从 ${sourceLabel(r.secondary)} 补搜` : '已合并两个平台的搜索结果'}</div>`
+      ? `<div class="search-src-hint">${
+          r.fromFallback
+            ? `主平台(${sourceLabel(r.primary)})无相关结果,已从 ${others.join(' / ') || sourceLabel(r.secondary)} 补搜`
+            : `已合并 ${[sourceLabel(r.primary), ...others].join(' / ')} 的搜索结果`
+        }</div>`
       : '';
     const paint = () => {
       el.main.innerHTML = `<div class="view-title">${title}${viewToggleHtml('search')}</div>${srcHint}` +
@@ -1098,10 +1117,12 @@ async function renderMyPlaylists() {
     return first.localId ? localMusic.getCoverUrl(first.localId).catch(() => '') : fixImgUrl(first.img, 480);
   }));
   el.main.innerHTML =
-    '<div class="view-title">📁 我的歌单<span class="sub">粘贴分享链接/歌单号(酷狗·网易云均可),或输入歌单名搜索 · 公开歌单即可播放</span></div>' +
+    '<div class="view-title">📁 我的歌单<span class="sub">粘贴分享链接/歌单号(酷狗·网易云·QQ音乐均可),或输入歌单名搜索 · 公开歌单即可播放</span></div>' +
     `<div class="my-add">
-       <input id="my-input" type="text" placeholder="粘贴歌单分享链接/歌单号,或输入歌单名(支持网易云)">
-       <button id="my-add-btn">添加</button>
+       <div class="my-input-row">
+         <input id="my-input" type="text" placeholder="粘贴歌单分享链接/歌单号,或输入歌单名(支持网易云 / QQ音乐)">
+         <button id="my-add-btn">添加</button>
+       </div>
        <button id="my-play-local">▶ 播放本地文件</button>
        <button id="my-new-local">＋ 新建本地歌单</button>
      </div>` +
@@ -1111,17 +1132,20 @@ async function renderMyPlaylists() {
             (p, i) => {
               const isLink = /^https?:/i.test(String(p.specialid || ''));
               const isNe = p.source === 'netease' || /^nc:/i.test(String(p.specialid || ''));
+              const isQq = p.source === 'qq' || /^qq:/i.test(String(p.specialid || ''));
               const sub = p.local
                 ? `本地 · ${p.count} 首`
                 : isNe
                   ? `${p.count ? `${p.count} 首` : '网易云歌单'}${p.mode === 'anon' && p.trackCount > p.count ? ' · 匿名前段' : ''}`
-                  : `${p.count ? `${p.count} 首 · ` : ''}${isLink ? '分享链接' : `歌单号 ${escapeHtml(String(p.specialid))}`}`;
+                  : isQq
+                    ? `${p.count ? `${p.count} 首` : 'QQ 音乐歌单'}${p.creator ? ` · ${escapeHtml(p.creator)}` : ''}`
+                    : `${p.count ? `${p.count} 首 · ` : ''}${isLink ? '分享链接' : `歌单号 ${escapeHtml(String(p.specialid))}`}`;
               return `
         <div class="card" data-i="${i}">
           <button class="card-remove" title="移除">✕</button>
           <button class="card-rename" title="重命名">✏️</button>
           <div class="card-play-hint">${coverImg(imgs[i], 480)}<button class="play-badge">▶</button></div>
-          <div class="card-name">${escapeHtml(p.specialname)}${isNe ? '<span class="src-tag src-netease">网易云</span>' : ''}</div>
+          <div class="card-name">${escapeHtml(p.specialname)}${isNe ? '<span class="src-tag src-netease">网易云</span>' : isQq ? '<span class="src-tag src-qq">QQ音乐</span>' : ''}</div>
           <div class="card-sub">${sub}</div>
         </div>`;
             }
@@ -1178,6 +1202,7 @@ async function renderMyPlaylists() {
         onBack: () => renderMyPlaylists(),
       };
       if (pl.source === 'netease' || /^nc:/i.test(String(pl.specialid || ''))) return renderNeteasePlaylist(pl, opts);
+      if (pl.source === 'qq' || /^qq:/i.test(String(pl.specialid || ''))) return renderQqPlaylist(pl, opts);
       renderPlaylistSongs(pl, opts);
     });
     // 本地歌单:点封面图 = 更换歌单封面(不触发打开歌单)
@@ -1208,6 +1233,9 @@ async function addMyPlaylist() {
   if (!parsed) return addMyPlaylistByName(text);
   // 网易云歌单:走第二数据源(登录全量 / 未登录按匿名口径),卡片带来源角标
   if (parsed.neteaseId || parsed.neteaseUrl) return addNeteasePlaylist(parsed);
+  // QQ 音乐歌单:走第三数据源,一次取全量
+  if (parsed.qqId) return addQqPlaylist(parsed);
+  if (parsed.qqUrl) return toast('QQ 音乐短链请用 App 里的「分享 → 复制链接」,或在浏览器打开后取 playlist 链接', true);
   input.disabled = true;
   $('my-add-btn').disabled = true;
   try {
@@ -1304,6 +1332,79 @@ async function renderNeteasePlaylist(pl, opts = {}) {
       `<div class="view-title"><button class="back-btn">${escapeHtml(backLabel)}</button> ${escapeHtml(title)}</div>` + emptyBox('加载失败');
     el.main.querySelector('.back-btn').addEventListener('click', onBack);
     toast('无法连接网易云服务,请确认 :3002 已启动', true);
+  }
+}
+
+/**
+ * QQ 音乐歌单加入「我的歌单」:
+ * - 一次取全量(实测 qq-api 的 /songlist 不截断,451 首 274ms)
+ * - 持久化键前缀 qq: (区分酷狗/网易云),卡片带「QQ音乐」角标
+ */
+async function addQqPlaylist(parsed) {
+  const input = $('my-input');
+  const btn = $('my-add-btn');
+  input.disabled = true;
+  btn.disabled = true;
+  const original = btn.textContent;
+  try {
+    const r = await api.getQqPlaylist(parsed, ({ fetched, total }) => {
+      btn.textContent = total > fetched ? `拉取 ${fetched}/${total}` : `拉取 ${fetched}`;
+    });
+    if (r.error) {
+      toast(r.error, true);
+      return;
+    }
+    const key = `qq:${r.id}`;
+    const title = r.name || `QQ 音乐歌单(${r.songs.length}首)`;
+    const entry = {
+      specialid: key,
+      specialname: title,
+      img: r.cover || r.songs[0]?.img || '',
+      count: r.songs.length,
+      source: 'qq',
+      creator: r.creator || '',
+      trackCount: r.trackCount || r.songs.length,
+      truncated: !!r.truncated,
+    };
+    if (!insertMyPlaylist(entry)) return toast('这个歌单已添加过');
+    renderMyPlaylists();
+    const tail = r.truncated ? `(仅取前 ${r.songs.length} 首)` : '';
+    toast(`已添加「${title}」${r.songs.length} 首${tail}`);
+  } catch {
+    toast('无法连接 QQ 音乐服务,请确认 :3004 已启动', true);
+  } finally {
+    input.disabled = false;
+    btn.disabled = false;
+    btn.textContent = original;
+  }
+}
+
+/** QQ 音乐歌单曲目页:本地不缓存曲目,每次打开现拉 */
+async function renderQqPlaylist(pl, opts = {}) {
+  const backLabel = opts.backLabel || '‹ 返回我的歌单';
+  const onBack = opts.onBack || renderMyPlaylists;
+  const title = pl.specialname || 'QQ 音乐歌单';
+  el.main.innerHTML =
+    `<div class="view-title"><button class="back-btn">${escapeHtml(backLabel)}</button> ${escapeHtml(title)}</div>` + loadingBox();
+  el.main.querySelector('.back-btn').addEventListener('click', onBack);
+  try {
+    const r = await api.getQqPlaylist({ qqId: String(pl.specialid).replace(/^qq:/, '') });
+    if (r.error) {
+      el.main.innerHTML =
+        `<div class="view-title"><button class="back-btn">${escapeHtml(backLabel)}</button> ${escapeHtml(title)}</div>` + emptyBox(r.error);
+      el.main.querySelector('.back-btn').addEventListener('click', onBack);
+      toast(r.error, true);
+      return;
+    }
+    const subs = [`共 ${r.songs.length} 首`, 'QQ 音乐'];
+    if (r.creator) subs.unshift(r.creator);
+    if (r.truncated) subs.push(`超出上限,仅取前 ${r.songs.length} 首`);
+    renderSongListView(r.songs, title, { coverUrl: r.cover, sub: subs.join(' · '), backLabel, onBack });
+  } catch {
+    el.main.innerHTML =
+      `<div class="view-title"><button class="back-btn">${escapeHtml(backLabel)}</button> ${escapeHtml(title)}</div>` + emptyBox('加载失败');
+    el.main.querySelector('.back-btn').addEventListener('click', onBack);
+    toast('无法连接 QQ 音乐服务,请确认 :3004 已启动', true);
   }
 }
 
@@ -1448,9 +1549,9 @@ function renderLocalPlaylist(pl) {
   });
 }
 
-// ---------- 登录(双平台)/ VIP ----------
+// ---------- 登录(三平台)/ VIP ----------
 let qrTimer = null;
-let loginPlatform = 'kugou'; // 登录弹窗当前平台:两个按钮各管一个平台
+let loginPlatform = 'kugou'; // 登录弹窗当前平台:三个按钮各管一个平台
 
 function setQrStatus(msg, warn = false) {
   el.qrStatus.textContent = msg;
@@ -1463,6 +1564,7 @@ async function startQrFlow() {
   if (el.qrImg) el.qrImg.src = '';
   setQrStatus('正在获取二维码…');
   if (loginPlatform === 'netease') return startNeteaseQr();
+  if (loginPlatform === 'qq') return startQqQr();
   return startKugouQr();
 }
 
@@ -1542,6 +1644,47 @@ function openLoginModal(platform = 'kugou') {
   setLoginPlatform(platform);
 }
 
+/** QQ 音乐扫码:服务端自建 ptlogin2 链路,0 成功 / 67 已扫待确认 / 65 失效 / 66 未扫 */
+async function startQqQr() {
+  try {
+    const { img } = await qq.getQqQr();
+    if (!img) {
+      setQrStatus('二维码获取失败,请重试', true);
+      return;
+    }
+    el.qrImg.src = img;
+    setQrStatus('请用手机 QQ 扫码(登录 QQ 音乐)');
+    qrTimer = setInterval(async () => {
+      try {
+        const r = await qq.checkQqQr();
+        if (r.code === 0) {
+          clearInterval(qrTimer);
+          qrTimer = null;
+          setQrStatus('登录成功 ✓');
+          await qq.refreshQqLogin();
+          toast('QQ 音乐登录成功');
+          setTimeout(closeLoginModal, 600);
+          refreshLoginState();
+        } else if (r.code === 67) {
+          setQrStatus('已扫码,请在手机上确认');
+        } else if (r.code === 65) {
+          setQrStatus('二维码已过期,重新获取…');
+          startQqQr();
+        } else if (r.ok === false) {
+          // 换取 cookie 失败(如未开通 QQ 音乐):停掉轮询,把服务端的原因照实说
+          clearInterval(qrTimer);
+          qrTimer = null;
+          setQrStatus(r.error || '登录失败,请重试', true);
+        }
+      } catch {
+        /* 瞬时网络错误,下一轮重试 */
+      }
+    }, 2000);
+  } catch {
+    setQrStatus('二维码获取失败,请重试', true);
+  }
+}
+
 function closeLoginModal() {
   el.loginModal.classList.remove('open');
   clearInterval(qrTimer);
@@ -1549,17 +1692,21 @@ function closeLoginModal() {
   if (el.qrImg) el.qrImg.src = '';
 }
 
-/** 登录弹窗平台切换:默认酷狗(保持既有扫码路径),网易云走独立二维码与状态轮询 */
+/** 登录弹窗平台切换:默认酷狗(保持既有扫码路径),网易云 / QQ 各走独立二维码与状态轮询 */
 function setLoginPlatform(platform) {
-  loginPlatform = platform === 'netease' ? 'netease' : 'kugou';
+  loginPlatform = platform === 'netease' ? 'netease' : platform === 'qq' ? 'qq' : 'kugou';
   el.loginTabKugou?.classList.toggle('active', loginPlatform === 'kugou');
   el.loginTabNetease?.classList.toggle('active', loginPlatform === 'netease');
-  if (el.loginTitle) el.loginTitle.textContent = loginPlatform === 'netease' ? '扫码登录网易云' : '扫码登录酷狗';
+  el.loginTabQq?.classList.toggle('active', loginPlatform === 'qq');
+  const titles = { kugou: '扫码登录酷狗', netease: '扫码登录网易云', qq: '扫码登录 QQ 音乐' };
+  if (el.loginTitle) el.loginTitle.textContent = titles[loginPlatform];
   if (el.loginTip) {
     el.loginTip.textContent =
       loginPlatform === 'netease'
         ? '网易云 VIP 歌曲需要该平台 VIP 账号;搜索会优先使用已登录的平台'
-        : '登录后展示你的 VIP 状态;VIP 歌曲可播放,音质最高 320k';
+        : loginPlatform === 'qq'
+          ? 'QQ 音乐付费歌曲需要绿钻;免费歌曲无需登录即可播放。扫码用的是手机 QQ'
+          : '登录后展示你的 VIP 状态;VIP 歌曲可播放,音质最高 320k';
   }
   if (el.loginModal.classList.contains('open')) startQrFlow();
 }
@@ -1586,9 +1733,9 @@ function formatVipLabel(d) {
 /** 登录态签名:任一平台登录/退出都视为变化,用于作废播放器的取链缓存 */
 let lastAuthSig = '';
 
-/** 登录态刷新(双平台):酷狗拉 VIP 详情,网易云以登录时落下的资料为准 */
+/** 登录态刷新(三平台):酷狗拉 VIP 详情,网易云 / QQ 以登录时落下的资料为准 */
 export async function refreshLoginState() {
-  const sig = `${api.hasLogin() ? '1' : '0'}:${netease.hasNeteaseLogin() ? '1' : '0'}`;
+  const sig = `${api.hasLogin() ? '1' : '0'}:${netease.hasNeteaseLogin() ? '1' : '0'}:${qq.hasQqLogin() ? '1' : '0'}`;
   if (lastAuthSig && sig !== lastAuthSig) {
     // 未登录时缓存的「VIP 不可播」结果会持续 10 分钟,登录后必须立即作废
     // (否则表现为「登录了还要重启 APP 才生效」)
@@ -1605,20 +1752,23 @@ export async function refreshLoginState() {
   updateDrawerUser(null);
 }
 
-/** 抽屉用户区:双平台状态 + 两个平台登录按钮(两个按钮各管一个平台,状态互不影响) */
+/** 抽屉用户区:三平台状态 + 三个平台登录按钮(三个按钮各管一个平台,状态互不影响) */
 function updateDrawerUser(kgVip) {
   const wrap = el.drawerUser;
   const kg = api.hasLogin();
   const ne = netease.hasNeteaseLogin();
   const neInfo = netease.getNeteaseLogin();
-  wrap.dataset.logged = kg || ne ? '1' : '0';
-  if (!kg && !ne) {
+  const q = qq.hasQqLogin();
+  const qInfo = qq.getQqLogin();
+  wrap.dataset.logged = kg || ne || q ? '1' : '0';
+  if (!kg && !ne && !q) {
     el.drawerUserTitle.textContent = '未登录';
-    el.drawerUserSub.textContent = '酷狗 / 网易云 任选一个平台扫码登录';
+    el.drawerUserSub.textContent = '酷狗 / 网易云 / QQ音乐 任选一个平台扫码登录';
   } else {
     const parts = [];
     if (kg) parts.push(kgVip ? formatVipLabel(kgVip) : '酷狗已登录');
     if (ne) parts.push(neInfo?.vipName ? `网易云 · ${neInfo.vipName}` : '网易云已登录');
+    if (q) parts.push(qInfo?.vipName ? `QQ音乐 · ${qInfo.vipName}` : 'QQ音乐已登录');
     el.drawerUserTitle.textContent = parts.join(' / ');
     el.drawerUserSub.textContent = '点击进入我的账号';
   }
@@ -1630,11 +1780,15 @@ function updateDrawerUser(kgVip) {
     el.loginNeteaseBtn.textContent = ne ? '网易云已登录' : '网易云登录';
     el.loginNeteaseBtn.classList.toggle('logged', ne);
   }
+  if (el.loginQqBtn) {
+    el.loginQqBtn.textContent = q ? 'QQ音乐已登录' : 'QQ音乐登录';
+    el.loginQqBtn.classList.toggle('logged', q);
+  }
 }
 
 /** 抽屉用户区:未登录任一平台 → 登录弹窗;已登录 → 进「我的账号」页(退出登录在页内) */
 async function onDrawerUserClick() {
-  if (!api.hasLogin() && !netease.hasNeteaseLogin()) {
+  if (!api.hasLogin() && !netease.hasNeteaseLogin() && !qq.hasQqLogin()) {
     openLoginModal('kugou');
     return;
   }
@@ -1681,36 +1835,43 @@ function pickRankArray(d) {
 
 /** 账号卡骨架:已登录显示头像/昵称/UID/徽章 + 退出;未登录显示对应平台「登录」按钮 */
 function accountCardHtml(platform, data) {
-  const isNe = platform === 'netease';
-  const name = data?.name || (isNe ? '网易云音乐' : '酷狗音乐');
-  const sub = data?.sub || (isNe ? '未登录 · 登录后可用该平台 VIP 音源' : '未登录 · 登录后可用 VIP 音源');
+  const meta = {
+    kugou: { name: '酷狗音乐', ph: '酷', sub: '未登录 · 登录后可用 VIP 音源', logoutId: 'user-logout' },
+    netease: { name: '网易云音乐', ph: '网', sub: '未登录 · 登录后可用该平台 VIP 音源', logoutId: 'nc-logout' },
+    qq: { name: 'QQ 音乐', ph: 'Q', sub: '未登录 · 免费曲可直接播,付费曲需绿钻', logoutId: 'qq-logout' },
+  }[platform] || { name: '未知平台', ph: '?', sub: '未登录', logoutId: 'user-logout' };
+  const name = data?.name || meta.name;
+  const sub = data?.sub || meta.sub;
   const avatar = data?.avatar || '';
   const badge = data?.badge || '';
   const logged = !!data?.logged;
   return `
     <div class="account-head">
-      ${avatar ? `<img class="user-avatar" src="${escapeHtml(avatar)}" alt="">` : `<div class="account-ph">${isNe ? '网' : '酷'}</div>`}
+      ${avatar ? `<img class="user-avatar" src="${escapeHtml(avatar)}" alt="">` : `<div class="account-ph">${meta.ph}</div>`}
       <div class="user-info">
         <div class="user-name">${escapeHtml(name)}${badge ? `<span class="vip-badge">${escapeHtml(badge)}</span>` : ''}</div>
         <div class="user-sub">${escapeHtml(sub)}</div>
       </div>
     </div>
     ${logged
-      ? `<button class="user-logout" id="${isNe ? 'nc-logout' : 'user-logout'}">退出登录</button>`
+      ? `<button class="user-logout" id="${meta.logoutId}">退出登录</button>`
       : `<button class="platform-btn" data-login-platform="${platform}">登录</button>`}`;
 }
 
-/** 我的账号页:双平台账号卡各管各的登录/退出;下方保留酷狗听歌排行 */
+/** 我的账号页:三平台账号卡各管各的登录/退出;下方保留酷狗听歌排行 */
 async function renderUserPage() {
   const kgLocal = localLoginInfo();
   const kg = api.hasLogin();
   const ne = netease.hasNeteaseLogin();
   const neInfo = netease.getNeteaseLogin();
+  const q = qq.hasQqLogin();
+  const qInfo = qq.getQqLogin();
   el.main.innerHTML =
-    '<div class="view-title">👤 我的账号<span class="sub">酷狗 + 网易云 · 双平台账号</span></div>' +
+    '<div class="view-title">👤 我的账号<span class="sub">酷狗 + 网易云 + QQ 音乐 · 三平台账号</span></div>' +
     `<div class="account-grid">
       <div class="account-card" id="acct-kugou">${accountCardHtml('kugou', kg ? { logged: true, name: '酷狗用户', sub: `UID ${kgLocal.userid || '未知'}` } : null)}</div>
       <div class="account-card" id="acct-netease">${accountCardHtml('netease', ne ? { logged: true, name: neInfo?.nickname || '网易云用户', sub: `UID ${neInfo?.userId || ''}`, avatar: neInfo?.avatar, badge: neInfo?.vipName } : null)}</div>
+      <div class="account-card" id="acct-qq">${accountCardHtml('qq', q ? { logged: true, name: qInfo?.nickname || 'QQ 用户', sub: `UIN ${qInfo?.uin || ''}`, avatar: qInfo?.avatar, badge: qInfo?.vipName } : null)}</div>
     </div>
     <div class="user-actions">
       <button class="chip" id="user-refresh" title="重新拉取账号信息">刷新</button>
@@ -1733,6 +1894,12 @@ async function renderUserPage() {
     await netease.logoutNetease();
     refreshLoginState();
     toast('已退出网易云登录');
+    showView('user');
+  });
+  el.main.querySelector('#qq-logout')?.addEventListener('click', async () => {
+    await qq.logoutQq();
+    refreshLoginState();
+    toast('已退出 QQ 音乐登录');
     showView('user');
   });
   el.main.querySelector('#user-refresh')?.addEventListener('click', () => showView('user'));
@@ -1770,6 +1937,21 @@ async function renderUserPage() {
     } catch { /* 上游暂不可用 */ }
   }
 
+  // QQ 音乐资料:同上,服务端 cookie 为准刷新一次
+  if (q) {
+    try {
+      const info = await qq.refreshQqLogin();
+      if (info) {
+        fillAccountCard('qq', {
+          name: info.nickname,
+          sub: `UIN ${info.uin}`,
+          avatar: info.avatar,
+          badge: info.vipName,
+        });
+      }
+    } catch { /* 上游暂不可用 */ }
+  }
+
   // 听歌排行(酷狗):未登录不请求,避免上游 502 噪声
   const rankBox = el.main.querySelector('#user-rank');
   if (!kg) {
@@ -1795,7 +1977,8 @@ async function renderUserPage() {
 
 /** 更新账号卡文本/头像/徽章(不重渲染,保留已绑定事件) */
 function fillAccountCard(platform, { name, sub, avatar, badge }) {
-  const card = el.main.querySelector(platform === 'netease' ? '#acct-netease' : '#acct-kugou');
+  const sel = platform === 'netease' ? '#acct-netease' : platform === 'qq' ? '#acct-qq' : '#acct-kugou';
+  const card = el.main.querySelector(sel);
   if (!card) return;
   if (name) {
     const nameEl = card.querySelector('.user-name');
@@ -1964,7 +2147,8 @@ function applySongCover(song) {
  */
 async function fillCoverFallback(song) {
   if (!song || song.img || song.local) return; // 本地歌封面走 IDB,不发 /images、词曲网络检索
-  if (song.source === 'netease') return; // 网易云封面直接来自搜索/详情,没有也不走酷狗接口
+  // 网易云 / QQ:封面直接来自搜索/详情(QQ 用 albummid 拼 y.gtimg.cn),没有也不走酷狗接口
+  if (song.source === 'netease' || song.source === 'qq') return;
   const token = (song._coverReq = (song._coverReq || 0) + 1);
   let img = '';
   if (song.albumId) img = await api.getSongCover(song.hash, song.albumId);
@@ -2302,7 +2486,7 @@ export function initUI() {
     if (activeTab === 'queue') renderQueue();
   });
 
-  // 登录 / VIP(入口 = 抽屉用户区;两个平台按钮各管一个平台,状态互不影响)
+  // 登录 / VIP(入口 = 抽屉用户区;三个平台按钮各管一个平台,状态互不影响)
   el.drawerUser.addEventListener('click', onDrawerUserClick);
   el.loginKugouBtn?.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -2314,6 +2498,11 @@ export function initUI() {
   });
   el.loginTabKugou?.addEventListener('click', () => setLoginPlatform('kugou'));
   el.loginTabNetease?.addEventListener('click', () => setLoginPlatform('netease'));
+  el.loginTabQq?.addEventListener('click', () => setLoginPlatform('qq'));
+  el.loginQqBtn?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openLoginModal('qq');
+  });
   el.loginClose.addEventListener('click', closeLoginModal);
   el.loginModal.addEventListener('click', (e) => {
     if (e.target === el.loginModal) closeLoginModal();
@@ -2321,6 +2510,8 @@ export function initUI() {
   refreshLoginState();
   // 网易云:启动时用服务端 cookie 校验一次资料(失败保留本地标记,不清登录态)
   if (netease.hasNeteaseLogin()) netease.refreshNeteaseLogin().then(() => refreshLoginState());
+  // QQ 音乐:同上,以服务端 cookie 文件为准(本地标记可能是旧的)
+  if (qq.hasQqLogin()) qq.refreshQqLogin().then(() => refreshLoginState());
 
   // 音量初始值:player 已从 vmp.volume.v1 恢复上次的值,这里只把 UI 同步成它的真值
   // (⚠️ 旧代码在这写 player.setVolume(el.volume.value/100) 会把 HTML 默认 80% 强行盖上去,

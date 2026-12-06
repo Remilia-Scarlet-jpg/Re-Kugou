@@ -5,7 +5,7 @@
 ## 项目定位
 
 - 零依赖原生 ES 模块音乐播放器,无构建步骤;`web/` 由 `server.js`(:3001)静态服务
-- 数据源 = 本地 KuGouMusicApi 源码版(`api\`,:3000)**酷狗音乐** + 网易云 API(`tools\netease-api`,:3002,2026-11 接入);双平台登录/搜索/播放,详见下方「第二数据源:网易云」
+- 数据源 = 本地 KuGouMusicApi 源码版(`api\`,:3000)**酷狗音乐** + 网易云 API(`tools\netease-api`,:3002,2026-11 接入)+ QQ 音乐 API(`tools\qq-api`,:3004,2026-12 接入);三平台登录/搜索/播放,详见下方「第二/第三数据源」
 - 仅供学习交流,尊重版权、勿商用(此声明保留在所有用户可见文档中)
 
 ## 硬性约束(违反即出错)
@@ -44,7 +44,7 @@
   - 注入只经 preload(contextIsolation+sandbox 全开);页面不得拿 ipcRenderer 本体
   - 窗口控件/拖拽条零 border(铁律 #6 延续);**登录入口 = 抽屉用户大标题,主页右上角登录按钮已移除**;桌词小窗 = 无边框透明置顶 BrowserWindow(setWindowOpenHandler,页面 moveBy/7s 自关零改动)
   - 根 package.json **dependencies 必须留空**(防 electron-builder 误捆);api 依赖经 `npm run stage` 从 lockfile 图遍历入包;打包 = `npm run dist`;产物 `release\REKG Setup x.y.z.exe`;卸载保留 `%APPDATA%\REKG` 数据(旧版「星际音乐」数据目录由 main.js 启动时自动改名迁移)
-  - **版本号规则(先生定调,每次打包前照此改 package.json version)**:每次修改 +0.0.1;patch 累计满 10 次进位 minor +0.1 且 patch 归零(如 1.0.9 的下一次 → 1.1.0);**同一轮内的多次修正不重复进位**。已打包基线:1.1.1(2026-09-12 热搜移除)/ 1.1.2(2026-09-13 界面调整五项)/ **1.1.3(2026-09-17 视觉面板分组收缩 / 歌单取全量 / 收藏他人歌单 / 「我的酷狗」页 / 桌词锁定穿透 / 壁纸音量 / 音量持久化)** —— 1.1.3 安装包已产出(`release\REKG Setup 1.1.3.exe`);**当前基准 1.1.6**(先生 2026-11-06 定调:把 1.2.x 这批更新**统一归档为 1.1.6**;⚠️ 数值上低于本地已打过的 1.1.9/1.2.0/1.2.1 —— 那三个是 560MB 的异常包(见下方「打包坑」),`release/` 里可能还留着,装 1.1.6 前先卸载旧版);**2026-11-21 场景壁纸轮已进位:package.json = 1.1.9**(1.1.8 已被双平台接入轮占用;本轮多次修正只进一次),下次打包出 1.1.9;**2026-12-04 歌曲展示切换 + 自定义队列轮已进位:package.json = package-lock.json = 1.2.0**(1.1.9 patch 累计满 10 → minor 进位;**由先生手动打包**),下次打包出 1.2.0;**2026-12-05 工坊视频壁纸轮已进位:package.json = package-lock.json = 1.2.2**(1.2.1 已被 AI 歌词密钥轮占用;本轮多次修正只进一次),下次打包出 1.2.2
+  - **版本号规则(先生定调,每次打包前照此改 package.json version)**:每次修改 +0.0.1;patch 累计满 10 次进位 minor +0.1 且 patch 归零(如 1.0.9 的下一次 → 1.1.0);**同一轮内的多次修正不重复进位**。已打包基线:1.1.1(2026-09-12 热搜移除)/ 1.1.2(2026-09-13 界面调整五项)/ **1.1.3(2026-09-17 视觉面板分组收缩 / 歌单取全量 / 收藏他人歌单 / 「我的酷狗」页 / 桌词锁定穿透 / 壁纸音量 / 音量持久化)** —— 1.1.3 安装包已产出(`release\REKG Setup 1.1.3.exe`);**当前基准 1.1.6**(先生 2026-11-06 定调:把 1.2.x 这批更新**统一归档为 1.1.6**;⚠️ 数值上低于本地已打过的 1.1.9/1.2.0/1.2.1 —— 那三个是 560MB 的异常包(见下方「打包坑」),`release/` 里可能还留着,装 1.1.6 前先卸载旧版);**2026-11-21 场景壁纸轮已进位:package.json = 1.1.9**(1.1.8 已被双平台接入轮占用;本轮多次修正只进一次),下次打包出 1.1.9;**2026-12-04 歌曲展示切换 + 自定义队列轮已进位:package.json = package-lock.json = 1.2.0**(1.1.9 patch 累计满 10 → minor 进位;**由先生手动打包**),下次打包出 1.2.0;**2026-12-05 工坊视频壁纸轮已进位:package.json = package-lock.json = 1.2.2**(1.2.1 已被 AI 歌词密钥轮占用;本轮多次修正只进一次),下次打包出 1.2.2;**2026-12-06 QQ 音乐第三数据源并入 1.2.2**(先生定调:不再单独进位,与工坊视频壁纸轮同版;package.json = package-lock.json = 1.2.2),下次打包出 **1.2.2**
   - 测试:安装版带 `--remote-debugging-port=9229` 启动 + `VMP_CDP_USE_EXISTING=1 node scripts/cdp_test.js`(attach 现有 target,/json/new 在 Electron 不可靠);dev 模式需 `ELECTRON_DISABLE_SECURITY_WARNINGS=1` 防 S9 误报
   - **本机环境坑:用户的 bash profile 全局设了 `ELECTRON_RUN_AS_NODE=1`**,CLI 启动 electron 必须 `env -u ELECTRON_RUN_AS_NODE`(否则以纯 Node 运行、require('electron') 返回路径字符串);资源管理器双击 exe 不受影响
   - 镜像:`.npmrc` 三 key(registry/electron_mirror/electron_builder_binaries_mirror 均 npmmirror),安装失败先查镜像
@@ -67,7 +67,7 @@
 - `lifecycle.js` — active⇄hidden 生命周期状态机(内存优化):双信号取或(document.visibilitychange + Electron minimize/restore IPC `app:hidden`);订阅方挂起重型子系统;**桌面歌词不接入**(心跳/推送必须跨最小化存活);测试钩子 `__APP_LIFECYCLE`/`__APP_LIFECYCLE_API.hide()/show()`
 - `api.js` — 酷狗接口映射(lite 数据形状兼容);`server.js` — /api/url 与 /api/playlist 两个代理;账号侧新增 `getUserDetail`(→ /user/detail · v3/get_my_info)、`getListenRank`(→ /user/listen · v2/get_list)、`collectPlaylist`(→ /playlist/add · cloudlist v5/add_list,type=1=收藏既有歌单,三要素 listid/gid/创建者 userid 缺一上游即拒),三者都走 getJsonCred 带 cookie 且带 timestamp 破缓存
 - `store.js`/`config.js` — localStorage 键名 `vmp.<name>.v1` + 防抖写盘模式
-- **z 序**:wallpaper-layer → canvas(底)→ 右浏览抽屉 z4 → 歌词抽屉 z5 → toast/登录弹窗;playerbar z2;跨窗口通信 = BroadcastChannel `vmp-desktop-lyrics-v1`(桌词小窗)
+- **z 序**:wallpaper-layer → canvas(底)→ **.app z1(右浏览抽屉 z4 / 歌词抽屉 z5 都在这个栈里)** → playerbar z2 → 全屏歌词 z6 → **安装版 #win-bar z7(必须最高,无边框窗「─ ✕」是唯一出口)** → toast 50 / 登录·密钥弹窗 60;跨窗口通信 = BroadcastChannel `vmp-desktop-lyrics-v1`(桌词小窗)。⚠️ `.app` 自带 `z-index:1` 会建栈,**抽屉的 z4/z5 出不了这个栈** —— 任何要压过抽屉的浮层,层级必须 ≥2 且自己是 `.app` 的兄弟节点(2026-12-06 关闭按钮被盖就是栽在这)
 
 ## 数据源关键事实(酷狗)
 
@@ -97,6 +97,20 @@
 - **歌词**:`lyrics.js` 按 source 分支;网易云 `/lyric` 的 `lrc` + `tlyric` 拼接后交 parseLRC 语言配对(`tlyric` 与原文同时间轴)
 - **测试**:S31 用户页断言适配双账号卡;`cdp_test.js` 顺手修了两个既有脚本 bug(S32 `ev4` TDZ、S39/S40 `poll2` 未定义)
 
+## 第三数据源:QQ 音乐(2026-12 接入)
+
+- **服务**:`tools/qq-api`([jsososo/QQMusicApi](https://github.com/jsososo/QQMusicApi) v1.1.2,2022-07 停更,无 lockfile 只有 yarn.lock);`npm install --omit=dev` 得 140 包 / 17.5MB;独立端口 **3004**,入口是 **`bin/www`**(不是 app.js —— 它自己 createServer 并读 `PORT`/`QQ` 环境变量)。已就地加 `HOST` 支持(`server.listen(port, host)`,默认 `127.0.0.1`),上游原本绑 0.0.0.0。打包:`stage-app.js` 直连复制 node_modules(无 lockfile 无法按图遍历,17.6MB),Electron 四服务 fork(3000/3001/3002/3004),QQ 未就绪只警告不 fatal
+- **代理**:根 `server.js` 的 `/api/qq/<route>` 白名单(`search|song|song/url|songlist|lyric|user/*`)+ `/api/qq-status`;cookie 由服务端持有(`%APPDATA%\REKG\qq-cookie.json`),每次请求同时发 `Cookie` 头并带 `ownCookie=1`(让上游用本次 cookie 而不是它自己的全局文件),返回前不剥(上游本就不回 cookie)
+- **扫码登录(自建,QQMusicApi 没有登录接口)**:`POST /api/qq-login/qr|check|logout`。链路 `ptqrshow`(拿 PNG + `qrsig`)→ `ptqrlogin` 轮询(`66` 未扫 / `67` 已扫待确认 / `65` 失效 / `0` 成功)→ 成功时从跳转 URL 取 `code` → `graph.qq.com/oauth2.0/token` 换 `access_token` → QQ 音乐 `QQConnectLogin.LoginServer/QQLogin` 换 `musickey` → 拼 `uin/qqmusic_key/qm_keyst` 落盘。⚠️ **`musics.fcg` 的 sign 是混淆过的商业签名,别重写** —— `server.js` 的 `qqUpstreamSign()` 直接 `require('tools/qq-api/util/sign.js')`(它导出 `__getSecuritySign`);qq-api 没装依赖时返回空串走失败分支
+- **实测口径(2026-12-06,十轮探针)**:搜索 `client_search_cp`、歌词 `fcg_query_lyric_new`、歌曲详情 `music.pf_song_detail_svr`、歌单 `fcg_ucc_getcdinfo_byids_cp` 全部可用;封面 `y.gtimg.cn/music/photo_new/T002R{size}x{size}M000{albummid}.jpg` 200
+- **播放权限(与网易云的实质差异)**:`pay.payplay=0` 免费曲**匿名就能拿到直链**(实测夜的钢琴曲5 可取且 HEAD 200);`payplay=1` 一律返回 `result=104003` / **purl 为空,连试听片段都没有**(网易云匿名给 45s `freeTrialInfo`,QQ 什么都不给)→ `resolveQqUrl` 用 payplay 预判 `needsVip`,**不要等取链失败才提示**。⚠️ **拼接 filename 必须用 `strMediaMid`**(付费曲 `media_mid ≠ songmid`,用 songmid 拼必 404)
+- **歌单**:`/songlist` **一次就回全量**(451 首歌单 274ms 全取到),不做翻页 —— 该路由本身也不透传 `song_begin/song_num`(传了无效)。前端键前缀 **`qq:<dissid>`**,卡片带 `.src-tag.src-qq`(香槟金),`renderQqPlaylist()` 每次现拉;曲目用统一键 `q:<songmid>`
+- **歌词坑**:`/lyric` 有 `trans` 字段但**实测恒为空**(Shape of You / Dynamite / Lemon / Hello 四首外文歌全 0B)→ 外文歌只能走已有的 AI 翻译链路(`translate.js` 缓存键已加 `q:<id>`)
+- **歌模型**:`source:'qq'`,`id` = songmid(字符串) + `mediaMid`;`ui.js songKey` / store 队列校验 / lyrics 切歌守卫 / 桌词快照 / translate 缓存键 / local-music 收藏 全部已按 `q:` 前缀分支
+- **搜索**:`multi-source.js` 扩到三平台 `SOURCES=['kugou','netease','qq']`;主平台达标即止,否则**按「已登录优先 + 登录时间倒序」逐个补搜并提前收手**,返回 `tried` 记录尝试顺序(UI 提示不再写死「两个平台」)
+- **测试**:S50 十四项(代理链路 / 歌模型 / 播放权限 / 取链分派 / 歌单解析四形态 / 多源路由 / UI 入口 / 二维码 / 状态码 66 / 三张账号卡)
+
+
 ## UI/视觉规范(Mineradio 2.1.0 设计语言)
 
 - token:bg #08090b / paper #0e1014 / ink #e8ecef / muted #8a9099 / 主色 #00f5d4 薄荷 / #2442ff 蓝 / gold #f4d28a / visual-tint #9db8cf
@@ -106,8 +120,8 @@
 
 ## 测试约定
 
-- `node scripts/cdp_test.js` — Node 24 零依赖 WebSocket CDP 驱动,需双服务运行 + Chrome;当前 **387 项**(S49 工坊视频壁纸 +5;S47 歌曲展示切换 + 自定义队列 +14;S45 场景壁纸 +4;删安卓后 S36 −1、S44 配色与作用范围 +4;⚠️ 源码里 `grep "check\('"` 与运行分母存在历史累计差额,**一律以实际运行输出的分母为准**,早退分支可能少几项:上游短链只回 10 首时 S8b/S18 会各少几项)。**各 S 段(S1–S49)逐条覆盖明细**已归档到 `docs/CHANGELOG-ARCHIVE.md` 的「测试段明细」;本节只留每次都要守的约定(见下几条)。
-- **安装版验证**:`REKG_ALLOW_DEBUG=1` + `--remote-debugging-port=9229` 启动安装版 + `VMP_CDP_USE_EXISTING=1 node scripts/cdp_test.js`(Chrome 回归 + 安装版同 387 项双绿为交付标准;项数口径见上);**不带 REKG_ALLOW_DEBUG 时 9229 会被 strip**(CDP attach 失败先查该环境变量);attachTarget 已带重试(Electron 新 BrowserWindow 的 target 上 /json/list 有竞态,重开小窗偶发找不到)
+- `node scripts/cdp_test.js` — Node 24 零依赖 WebSocket CDP 驱动,需双服务运行 + Chrome;当前 **429 项**(S51 安装版窗口控件让位 +7;S50 QQ 音乐第三数据源 +14;S49 工坊视频壁纸 +5;S47 歌曲展示切换 + 自定义队列 +14;S45 场景壁纸 +4;删安卓后 S36 −1、S44 配色与作用范围 +4;⚠️ 源码里 `grep "check\('"` 与运行分母存在历史累计差额,**一律以实际运行输出的分母为准**,早退分支可能少几项:上游短链只回 10 首时 S8b/S18 会各少几项)。**各 S 段(S1–S50)逐条覆盖明细**已归档到 `docs/CHANGELOG-ARCHIVE.md` 的「测试段明细」;本节只留每次都要守的约定(见下几条)。
+- **安装版验证**:`REKG_ALLOW_DEBUG=1` + `--remote-debugging-port=9229` 启动安装版 + `VMP_CDP_USE_EXISTING=1 node scripts/cdp_test.js`(Chrome 回归 + 安装版同 429 项双绿为交付标准;项数口径见上);**不带 REKG_ALLOW_DEBUG 时 9229 会被 strip**(CDP attach 失败先查该环境变量);attachTarget 已带重试(Electron 新 BrowserWindow 的 target 上 /json/list 有竞态,重开小窗偶发找不到)
 - 测试要求**未登录态**(S10 走二维码弹窗路径);已登录态跑会因「点登录=退出确认」而失败
 - .state-box 类 = 加载态与错误空态共用 → 轮询等待错误态时须排除含 .spinner 的加载态
 - 操作 .nav-item/#search-input 前必须先 openDrawer()
@@ -116,6 +130,8 @@
 - 新功能 = 新增 S 段;跨页面状态用 `window.__APP_*` 标记暴露给测试
 
 ## 近期变更与不变量(2026-09 ~ 2026-11)
+
+- **安装版窗口控件让位(2026-12-06 先生反馈「未最大化时歌词页顶部遮挡安装版关闭按钮」)**:无边框窗没有系统标题栏,`#win-bar` 的「─ ✕」是**唯一出口**,而它原先 `z-index: 2` —— 低于歌词抽屉(z5)与全屏歌词(z6),窗口一窄(非最大化)面板头部正好覆盖关闭按钮,点下去命中的是歌词页而不是窗口按钮。修法三条:①`#win-bar` z-index 2 → **7**(压过 z5/z6,仍低于 toast 50 / 弹窗 60,不抢临时浮层);②`body[data-electron="1"]` 下 `.lyric-drawer` / `.right-drawer` 顶部从 12/20px 让位到 **44px**(32px 拖拽条 + 12px 间隙),`.lyric-full` 的 `padding-top` 与 `.lyric-full-close` 的 `top` 同步 +32px,**否则全屏歌词里退不出去**;③纯净模式(`body.ui-hidden`)窗口条自己已收起,面板恢复原 12/20px 不多留白。浏览器版没有 `#win-bar`、body 不带 `data-electron`,规则完全不生效。测试 S51 七项(顶部让位 / 窗口控件不被压住且可点 / 歌词页自己的「译 ✕」仍可点 / 全屏 ✕ 互不遮挡 / 纯净模式恢复 12px)。⚠️ 命中测试必须等抽屉 280ms 滑入结束再 `elementFromPoint`,否则落在视口外读回 null。
 
 - **场景壁纸(Wallpaper Engine 场景 .pkg,2026-11 接入,版本 1.1.9)**:视觉页「壁纸文件」组入口(2026-12 起改名「壁纸库…」)→ 画廊(2026-12 起场景/视频混排,缩略图 lazy 加载)→ iframe 内 WebWallGL 实时渲染。关键点:①**引擎是 vendor 里的自包含 UMD**(`web/js/vendor/webwallgl.global.min.js`,1.07MB,挂 `window.WebWallGL`;ESM 版对 mediabunny 是裸导入、浏览器无法直接解析,不可用)②**`httpSource(baseUrl)` 的 baseUrl 是项目目录不是文件** —— 传 `…/scene.pkg` 会让引擎去请求 `scene.pkg/project.json` 拿 404(实测踩过);宿主 `web/scene-wallpaper.html` 自带 CSP(`worker-src 'self' blob:` 必带),控制面 `window.__wp`(state/pause/resume/setVolume/setFit/capture/destroy)③**`server.js` 的 `/api/we/*` 三条路由**:`inventory`(60s 探测缓存 + 10s 清单缓存,payload 带 `sceneCount`/`videoCount`)/`files/<token>/<rel>`(**必须支持 Range**,`scene.pkg` 最大 336MB;token=base64url 绝对路径 → 两层围栏 fail-closed:先验目录在允许根内、再验相对路径不越出该目录)/`preview/<token>`;探测逻辑在 `electron/we-discovery.js`(server.js `require`,**只此一份**;注册表 + libraryfolders.vdf,只认存在 `steamapps/workshop/content/431960` 的库,60s TTL + inflight 去重)④**静态服务原本统一 `X-Frame-Options: DENY`,会把同源 iframe 一起挡掉** → 只对 `scene-wallpaper.html` 改 `SAMEORIGIN`(别改成全站放开)。前端:`wallpaper.js` 新增 `type:'scene'`(切走时 `__wp.destroy()` + `remove()` 回收 WebGL 上下文 —— 浏览器上限约 16 个;生命周期隐藏时 `pause()` 停 rAF);首帧前用 `previewToken` 缩略图垫底,`__wp.state().phase==='live'` 后由看门狗撤掉。已知噪声:引擎在 pkg 路径下仍会探测松散工程入口 `scene.json` → 一条 404(S9 的 isEnvNoise 已豁免)。测试 S45 四项
 - **工坊视频壁纸(Wallpaper Engine video 类型,2026-12 接入,版本 1.2.2)**:先生反馈「场景能搜到、视频搜不到」—— 原画廊只 `filter(type==='scene')`,把 WE 的视频类项目整个滤掉了。修法:①`electron/we-discovery.js` 删掉 `SCENE_KINDS` 白名单、放开 `type` 原值,新增 `resolveVideoMain()`(声明 file 存在就用,否则取目录里**唯一**的视频文件)+ `VIDEO_EXT_RE`(mp4/webm/mkv/m4v/avi/mov);顺手修了 **project.json 的 UTF-8 BOM**(Windows 记事本另存的项目 `JSON.parse` 直接抛 → 整条项目被静默丢弃,fixture 实测踩到)②`server.js` 的 `WE_MIME` 补 `m4v/mkv/mov`(缺了就按 octet-stream 发给 `<video>`,Chrome 会拒绝播放),`inventory` 多回一个 `videoCount` ③`wallpaper.js` 新增 `type:'wevideo'`:与本地「选择视频」的区别是**源走 `/api/we/files`(Range 磁盘流)、不落 IndexedDB**(工坊素材几十上百 MB,复制进浏览器配额纯属浪费),`applyWeVideo()` / `weVideoUrl()` / `weVideoState()` 三件套,生命周期 `suspend/resume` 与 `restore()` 都按新增类型分派(恢复时直接重建 URL,不用等 IDB 重读)④画廊改成 scene+video 混排,每张带 `.wp-scene-badge`(场景/视频)角标、状态行显示「共 N 个壁纸(场景 X · 视频 Y)」,测试标记 `__APP_WP_SCENE_COUNT`/`__APP_WP_VIDEO_COUNT`/`__APP_WP_ITEM_COUNT`。**视频默认静音起步**(自动播放策略),音量由 fx 的 `bgVolume`/`bgDuck` 统一支配,与其它壁纸同一条链路。S45 的场景点击断言同步改为按 `data-type==='scene'` 选卡(混排后 `querySelector` 第一个可能是视频)。测试 S49 五项

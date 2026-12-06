@@ -4,6 +4,7 @@
  */
 import { CONFIG } from './config.js';
 import * as netease from './netease.js';
+import * as qq from './qq.js';
 
 async function getJson(path, params = {}) {
   const qs = new URLSearchParams();
@@ -281,9 +282,14 @@ export async function getPlaylistSongs(specialid, url = '') {
 /**
  * 从用户粘贴的文本解析歌单:
  * - 网易云链接(music.163.com / y.music.163.com / 163cn.tv 短链)→ {neteaseId} 或 {neteaseUrl}
+ * - QQ 音乐链接(y.qq.com / c.y.qq.com 带 disstid 或 playlist 路径)→ {qqId};
+ *   短链 c.y.qq.com/base/fcgi-bin/u?__=xxxx 无法直接取 id → {qqUrl}(交给服务端跟跳转)
  * - 带歌单号的酷狗链接(plist/list/ID 或 yy/special/single/ID)→ {id};
  * - 其他酷狗链接(如 t1.kugou.com 短链)→ {url}(交给服务端解析);
  * - 纯数字(≥6 位,视为歌单号)→ {id};识别不了 → null。
+ *
+ * ⚠️ 判断顺序:网易云 → QQ → 酷狗。QQ 的 y.qq.com 与酷狗 no 冲突,但必须都在
+ * 酷狗分支之前判完,否则带 qq.com 的链接会被当成酷狗链接交出去。
  */
 export function parsePlaylistInput(text) {
   const t = String(text || '').trim();
@@ -298,6 +304,19 @@ export function parsePlaylistInput(text) {
     if (idm) return { neteaseId: idm[1] };
     // 短链(163cn.tv/xxxx):id 藏在跳转目标里,交给服务端跟一次 Location
     if (/163cn\.tv/i.test(clean)) return { neteaseUrl: clean };
+    return null;
+  }
+  // QQ 音乐:playlist/<id> / disstid=<id> / taoge.html?id=<id>;短链交给服务端
+  const qqLink = t.match(/https?:\/\/[^\s"'<>]*(?:y\.qq\.com|qq\.com)[^\s"'<>]*/i);
+  if (qqLink) {
+    const clean = qqLink[0].replace(/[。!?;:,、]+$/g, '');
+    const idm =
+      clean.match(/playlist\/(\d+)/i) ||
+      clean.match(/[?&#]disstid=(\d+)/i) ||
+      clean.match(/taoge\.html[^#]*?\bid=(\d+)/i) ||
+      clean.match(/[?&]id=(\d+)/i);
+    if (idm) return { qqId: idm[1] };
+    if (/c\.y\.qq\.com\/base\/fcgi-bin\/u/i.test(clean)) return { qqUrl: clean };
     return null;
   }
   const link = t.match(/https?:\/\/[^\s"'<>]*kugou\.com[^\s"'<>]*/i);
@@ -338,6 +357,22 @@ export async function getNeteasePlaylist(payload, onProgress) {
     return r;
   } catch (e) {
     return { error: e?.message || '网易云歌单解析失败' };
+  }
+}
+
+// ---------- QQ 音乐歌单(2026-12:三平台) ----------
+
+/**
+ * QQ 音乐歌单 → {id,name,cover,creator,trackCount,songs,truncated,error}
+ * payload:{qqId} 或 {qqUrl}(短链);失败统一返回 error 字段,不抛异常。
+ */
+export async function getQqPlaylist(payload, onProgress) {
+  try {
+    const id = payload?.qqId || '';
+    if (!id) return { error: '无法从链接中识别 QQ 音乐歌单 id' };
+    return await qq.getQqPlaylist(id, onProgress);
+  } catch (e) {
+    return { error: e?.message || 'QQ 音乐歌单解析失败' };
   }
 }
 
@@ -416,17 +451,24 @@ export async function getSongUrlVip(hash, quality = '320') {
 }
 
 /**
- * 统一取链(双平台,2026-11):
+ * 统一取链(三平台,2026-12 扩展 QQ):
  * - 网易云:走 /api/netease/song/url;freeTrialInfo 非空 = 当前身份只有试听片段,
  *   按【用户约定】VIP 曲没有 VIP 权限直接判不可播(reason='vip'),不播放试听片段;
+ * - QQ:走 /api/qq/song/url;purl 为空且 payplay=1 判 VIP 墙(reason='vip'),
+ *   ⚠️ 与网易云不同,QQ 的付费曲**匿名连试听片段都没有**,不会出现 45s 片段;
  * - 酷狗:保持原逻辑(登录优先 320k,回退公开音源兜底)。
- * player.js 只认本函数,不再自己拼两条链。
+ * player.js 只认本函数,不再自己拼多条链。
  */
 export async function resolveSongUrlForPlay(song) {
   if (song?.source === 'netease') {
     const r = await netease.resolveNeteaseUrl(song.id);
     if (!r.urls.length) return { urls: [], reason: 'vip' };
     if (r.freeTrial) return { urls: [], reason: 'vip', freeTrialEnd: r.freeTrial.end };
+    return { urls: r.urls, br: r.br };
+  }
+  if (song?.source === 'qq') {
+    const r = await qq.resolveQqUrl(song);
+    if (!r.urls.length) return { urls: [], reason: r.needsVip ? 'vip' : 'unavailable' };
     return { urls: r.urls, br: r.br };
   }
   const hash = song?.hash || '';

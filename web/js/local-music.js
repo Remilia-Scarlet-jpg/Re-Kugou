@@ -205,30 +205,38 @@ export function getPlaylists() {
 export function getPlaylistSongs(pl) {
   const locals = getSongs(pl?.songIds || []);
   const onlines = (pl?.onlineSongs || []).map((s) => ({
-    source: s.source === 'netease' ? 'netease' : 'kugou',
+    source: s.source === 'netease' ? 'netease' : s.source === 'qq' ? 'qq' : 'kugou',
     id: s.id,
     hash: s.hash || '', hash320: s.hash320 || '', localId: '',
+    mediaMid: s.mediaMid || '',
     name: s.name || '未知歌曲', artists: s.artists || '未知歌手',
     img: s.img || '', duration: s.duration, albumId: s.albumId || '', local: false,
   }));
   return [...locals, ...onlines];
 }
 
-/** 把一首歌加入本地歌单:本地歌 → songIds 引用(localId 去重);在线歌 → onlineSongs 内嵌(hash / 网易云 id 去重) */
+/** 把一首歌加入本地歌单:本地歌 → songIds 引用(localId 去重);在线歌 → onlineSongs 内嵌(按平台 id / hash 去重) */
 export function addSongToPlaylist(plId, song) {
   const pl = state.playlists.find((p) => p.id === plId);
   if (!pl || !song) return false;
+  const isNe = song.source === 'netease';
+  const isQq = song.source === 'qq';
+  const onlineId = isNe || isQq ? song.id : undefined;
   if (song.localId) {
     if (!pl.songIds.includes(song.localId)) pl.songIds.push(song.localId);
-  } else if (song.hash || (song.source === 'netease' && song.id != null)) {
+  } else if (song.hash || onlineId != null) {
     if (!pl.onlineSongs) pl.onlineSongs = [];
-    const isNe = song.source === 'netease';
-    const dup = pl.onlineSongs.some((s) => (isNe ? s.source === 'netease' && s.id === song.id : s.hash === song.hash));
+    const dup = pl.onlineSongs.some((s) =>
+      isNe ? s.source === 'netease' && s.id === song.id
+      : isQq ? s.source === 'qq' && s.id === song.id
+      : s.hash === song.hash
+    );
     if (!dup) {
       pl.onlineSongs.push({
-        source: isNe ? 'netease' : 'kugou',
-        id: isNe ? song.id : undefined,
+        source: isNe ? 'netease' : isQq ? 'qq' : 'kugou',
+        id: onlineId,
         hash: song.hash || '', hash320: song.hash320 || '', name: song.name || '未知歌曲',
+        mediaMid: song.mediaMid || '',
         artists: song.artists || '未知歌手', img: song.img || '', duration: song.duration,
         albumId: song.albumId || '', addedAt: Date.now(),
       });

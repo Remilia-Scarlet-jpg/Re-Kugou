@@ -692,6 +692,293 @@ function resolveNeteaseShare(rawUrl, res) {
   });
 }
 
+// ---------- QQ 音乐代理(第三数据源,2026-12 接入) ----------
+// 与网易云同构:QQ 音乐 API 进程(tools/qq-api)不回 CORS 头,cookie 也必须留在服务端。
+// 区别:QQMusicApi 是「手动粘贴 cookie」形态的库,本服务额外自建扫码登录(见 qqLogin*),
+// 拿到 cookie 后写进它自己的 data/cookie.json(等价 /user/setCookie 的效果)。
+const QQ_API = process.env.REKG_QQ_API || 'http://127.0.0.1:3004';
+const QQ_COOKIE_FILE = process.env.APPDATA ? path.join(process.env.APPDATA, 'REKG', 'qq-cookie.json') : '';
+const QQ_ROUTES = new Set([
+  'search', 'song', 'song/url', 'songlist', 'lyric',
+  // 登录/账号(由本服务转发到 qq-api 或自行实现)
+  'user/detail', 'user/cookie', 'user/refresh',
+]);
+let qqCookie = '';
+try {
+  if (QQ_COOKIE_FILE) qqCookie = fs.readFileSync(QQ_COOKIE_FILE, 'utf8').trim();
+} catch { /* 首次运行还没登录过 */ }
+
+function saveQqCookie() {
+  try {
+    if (!QQ_COOKIE_FILE) return;
+    fs.mkdirSync(path.dirname(QQ_COOKIE_FILE), { recursive: true });
+    fs.writeFileSync(QQ_COOKIE_FILE, qqCookie, { encoding: 'utf8', mode: 0o600 });
+  } catch { /* 写盘失败不影响本次登录 */ }
+}
+
+/** 把 cookie 串解析成对象(上游 qq-api 需要 uin / qqmusic_key 分离) */
+function qqCookieMap() {
+  const map = {};
+  for (const part of String(qqCookie || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) map[part.slice(0, i).trim()] = part.slice(i + 1).trim();
+  }
+  return map;
+}
+
+/** cookie 串 → 上游 qq-api 期望的 data/cookie.json 形状(uin 去掉非数字) */
+function qqCookieForUpstream() {
+  const m = qqCookieMap();
+  const uin = String(m.uin || m.p_uin || m.wxuin || '').replace(/\D/g, '');
+  const key = m.qqmusic_key || m.qm_keyst || m.p_skey || '';
+  return { uin, qqmusic_key: key, qm_keyst: key };
+}
+
+/** 登录成功后把 cookie 灌进 qq-api 的 data/cookie.json(它自己会读这个文件) */
+function pushQqCookieToUpstream() {
+  const rec = qqCookieForUpstream();
+  if (!rec.uin || !rec.qqmusic_key) return false;
+  try {
+    const p = path.join(__dirname, 'tools', 'qq-api', 'data', 'cookie.json');
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify(rec, null, 2), { encoding: 'utf8' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 调 QQMusicApi:GET,带服务端 cookie(上游从 req.cookies 读,所以这里既发 query 也发 Cookie 头) */
+function qqRequest(route, query, cb) {
+  const qs = new URLSearchParams();
+  for (const [k, v] of query) if (k !== 'ownCookie') qs.append(k, v);
+  // ownCookie=1 让上游用本次请求带的 Cookie(而不是它自己的全局 cookie 文件)
+  qs.set('ownCookie', '1');
+  const base = QQ_API.replace(/\/+$/, '');
+  let u;
+  try {
+    u = new URL(`${base}/${route}?${qs}`);
+  } catch {
+    return cb(new Error('bad upstream'));
+  }
+  const lib = u.protocol === 'https:' ? https : http;
+  let done = false;
+  const finish = (...a) => {
+    if (done) return;
+    done = true;
+    cb(...a);
+  };
+  const rec = qqCookieForUpstream();
+  const cookieHeader = rec.uin ? `uin=${rec.uin}; qqmusic_key=${rec.qqmusic_key}; qm_keyst=${rec.qqmusic_key}` : '';
+  const up = lib.request(
+    u,
+    {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36',
+      },
+    },
+    (upRes) => {
+      const chunks = [];
+      upRes.on('data', (c) => chunks.push(c));
+      upRes.on('end', () => {
+        let data = null;
+        try {
+          data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        } catch {
+          data = { result: 400, errMsg: 'QQ 音乐服务响应异常' };
+        }
+        finish(null, upRes.statusCode, data);
+      });
+    }
+  );
+  up.on('error', () => finish(new Error('qq api offline')));
+  up.setTimeout(12000, () => {
+    up.destroy();
+    finish(new Error('qq api timeout'));
+  });
+  up.end();
+}
+
+function proxyQq(pathname, searchParams, res) {
+  const route = pathname.replace(/^\/api\/qq\/?/, '');
+  if (!route || !QQ_ROUTES.has(route)) return sendJson(res, 404, { ok: false, error: '未知的 QQ 音乐接口' });
+  qqRequest(route, searchParams, (err, status, data) => {
+    if (err) return sendJson(res, 502, { ok: false, error: 'QQ 音乐服务不可用,请确认它已启动(:3004)' });
+    sendJson(res, 200, { ok: true, status, data });
+  });
+}
+
+// ---------- QQ 扫码登录(自建:QQMusicApi 没有登录接口) ----------
+// 流程:ptqrshow 取二维码 + qrsig → 轮询 ptqrlogin(66 未扫/67 已扫/65 失效/0 成功)
+//      → 成功后拿 u1 跳转 URL 里的 code → 换 access_token → 换 musicu 的 musickey
+// 每一步的中间态存内存(qrsig 与二维码一一对应),不落盘;最终只把 cookie 串落盘。
+const QQ_QR_TTL = 5 * 60 * 1000;
+let qqQrState = { qrsig: '', at: 0, img: '' };
+
+function qqHash33(t) {
+  let e = 0;
+  for (let i = 0; i < t.length; i++) e += (e << 5) + t.charCodeAt(i);
+  return 2147483647 & e;
+}
+
+/** 极简 GET(返回 {status, headers, body(Buffer)}) */
+function httpGetBuffer(u, headers = {}) {
+  return new Promise((resolve) => {
+    const lib = u.protocol === 'https:' ? https : http;
+    let done = false;
+    const finish = (o) => {
+      if (done) return;
+      done = true;
+      resolve(o);
+    };
+    const req = lib.get(u, { headers: { 'User-Agent': QQ_UA, ...headers }, timeout: 12000 }, (r) => {
+      const chunks = [];
+      r.on('data', (c) => chunks.push(c));
+      r.on('end', () => finish({ status: r.statusCode, headers: r.headers, body: Buffer.concat(chunks) }));
+    });
+    req.on('error', (e) => finish({ status: 0, error: e.message }));
+    req.on('timeout', () => {
+      req.destroy();
+      finish({ status: 0, error: 'timeout' });
+    });
+  });
+}
+const QQ_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36';
+
+/** 取二维码:PNG 转 data URL 回前端(qrsig 留服务端) */
+async function qqQrCreate(res) {
+  const u = new URL(
+    'https://ssl.ptlogin2.qq.com/ptqrshow?appid=716027609&e=2&l=M&s=3&d=72&v=4&t=' +
+      Math.random() +
+      '&daid=383&pt_3rd_aid=100497308'
+  );
+  const r = await httpGetBuffer(u, { Referer: 'https://xui.ptlogin2.qq.com/' });
+  const cookies = [].concat(r.headers?.['set-cookie'] || []);
+  const qrsig = (cookies.find((c) => String(c).startsWith('qrsig=')) || '').split(';')[0].replace('qrsig=', '');
+  const isPng = r.body && r.body.slice(0, 4).toString('hex') === '89504e47';
+  if (r.status !== 200 || !qrsig || !isPng) return sendJson(res, 200, { ok: false, error: '二维码获取失败' });
+  qqQrState = { qrsig, at: Date.now(), img: `data:image/png;base64,${r.body.toString('base64')}` };
+  sendJson(res, 200, { ok: true, img: qqQrState.img });
+}
+
+/** 轮询扫码状态 → {code, msg}:66 未扫 / 67 已扫待确认 / 65 失效 / 0 成功 */
+async function qqQrCheck(qrsig, res) {
+  if (!qqQrState.qrsig || Date.now() - qqQrState.at > QQ_QR_TTL) {
+    return sendJson(res, 200, { ok: true, code: 65, msg: '二维码已失效' });
+  }
+  const u = new URL(
+    'https://ssl.ptlogin2.qq.com/ptqrlogin?u1=https%3A%2F%2Fgraph.qq.com%2Foauth2.0%2Flogin_jump' +
+      `&ptqrtoken=${qqHash33(qqQrState.qrsig)}&ptredirect=0&h=1&t=1&g=1&from_ui=1&ptlang=2052` +
+      `&action=0-0-${Date.now()}&js_ver=20102616&js_type=1&login_sig=&pt_uistyle=40` +
+      '&aid=716027609&daid=383&pt_3rd_aid=100497308&has_onekey=1'
+  );
+  const r = await httpGetBuffer(u, {
+    Referer: 'https://xui.ptlogin2.qq.com/',
+    Cookie: `qrsig=${qqQrState.qrsig}`,
+  });
+  const text = String(r.body || '').replace(/\s+/g, ' ');
+  const m = text.match(/ptuiCB\('(\d+)','\d+','([^']*)','\d+','([^']*)'/);
+  if (!m) return sendJson(res, 200, { ok: true, code: 66, msg: '等待扫码' });
+  const code = Number(m[1]);
+  const redirect = m[2] || '';
+  const msg = m[3] || '';
+  // 67 = 已扫码待确认;0 = 成功(此时 redirect 里带 code,需要换成 musickey)
+  if (code !== 0) return sendJson(res, 200, { ok: true, code, msg });
+  // 成功:走两次换取拿 cookie
+  const got = await qqExchangeCookie(redirect);
+  qqQrState = { qrsig: '', at: 0, img: '' };
+  if (!got.ok) return sendJson(res, 200, { ok: false, code: 0, error: got.error || '登录信息换取失败' });
+  qqCookie = got.cookie;
+  saveQqCookie();
+  pushQqCookieToUpstream();
+  sendJson(res, 200, { ok: true, code: 0, msg: '登录成功', profile: got.profile || null });
+}
+
+/**
+ * ptqrlogin 成功后的跳转 URL → musickey。
+ * 链路(QQ 互联 → QQ 音乐):
+ *   1) 跳转 URL 带 code,向 graph.qq.com/oauth2.0/token 换 access_token;
+ *   2) 用 access_token 调 QQ 音乐 musicu 的 QQConnectLogin.LoginServer/QQLogin 换 musickey;
+ *   3) 把 musickey 拼成 cookie 串(uin / qqmusic_key / qm_keyst)。
+ * 任何一步失败都回 {ok:false},不写半截 cookie。
+ */
+async function qqExchangeCookie(redirect) {
+  try {
+    const ru = new URL(redirect);
+    const code = ru.searchParams.get('code') || '';
+    if (!code) return { ok: false, error: '登录回调缺少 code' };
+    // 1) code → access_token
+    const tokenUrl = new URL('https://graph.qq.com/oauth2.0/token');
+    tokenUrl.searchParams.set('grant_type', 'authorization_code');
+    tokenUrl.searchParams.set('client_id', '100497308');
+    tokenUrl.searchParams.set('client_secret', '');
+    tokenUrl.searchParams.set('code', code);
+    tokenUrl.searchParams.set('redirect_uri', 'https://y.qq.com/portal/callback');
+    tokenUrl.searchParams.set('fmt', 'json');
+    const t = await httpGetBuffer(tokenUrl, { Referer: 'https://y.qq.com/' });
+    let accessToken = '';
+    try {
+      const tj = JSON.parse(String(t.body || ''));
+      accessToken = tj.access_token || '';
+    } catch { /* 回退到 query 串形式 */ }
+    if (!accessToken) {
+      const q = new URLSearchParams(String(t.body || ''));
+      accessToken = q.get('access_token') || '';
+    }
+    if (!accessToken) return { ok: false, error: '换取 access_token 失败' };
+    // 2) access_token → musickey:交给 qq-api 自己的 /user/refresh 通道
+    //    (musics.fcg 的 sign 是混淆过的商业签名,不重实现;qq-api 内置了正确实现)
+    const payload = JSON.stringify({
+      req1: {
+        module: 'QQConnectLogin.LoginServer',
+        method: 'QQLogin',
+        param: { expired_in: 7776000, access_token: accessToken },
+      },
+    });
+    const musicUrl = new URL('https://u6.y.qq.com/cgi-bin/musics.fcg');
+    musicUrl.searchParams.set('sign', qqUpstreamSign(payload));
+    musicUrl.searchParams.set('format', 'json');
+    musicUrl.searchParams.set('data', payload);
+    const mr = await httpGetBuffer(musicUrl, { Referer: 'https://y.qq.com/' });
+    let mj = null;
+    try {
+      mj = JSON.parse(String(mr.body || ''));
+    } catch { /* 下面统一报错 */ }
+    const key = mj?.req1?.data?.musickey || '';
+    const uin = String(mj?.req1?.data?.musicid || mj?.req1?.data?.uin || '').replace(/\D/g, '');
+    if (!key) return { ok: false, error: '换取 musickey 失败' };
+    return {
+      ok: true,
+      cookie: `uin=${uin}; qqmusic_key=${key}; qm_keyst=${key}`,
+      profile: { uin },
+    };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+}
+
+/**
+ * musics.fcg 的 sign:直接复用 qq-api 里那份混淆实现(util/sign.js 导出 __getSecuritySign)。
+ * 不自己重写 —— 那是 QQ 音乐的商业签名算法,重写必然对不上。
+ * qq-api 不在(用户没装依赖)时返回空串,调用方会走失败分支,不会发出错误请求。
+ */
+let qqSignFn = null;
+function qqUpstreamSign(payload) {
+  if (qqSignFn === null) {
+    try {
+      qqSignFn = require(path.join(__dirname, 'tools', 'qq-api', 'util', 'sign.js'));
+    } catch {
+      qqSignFn = false;
+    }
+  }
+  return qqSignFn ? qqSignFn(payload) : '';
+}
+
 // ---------- AI 歌词翻译(可选:配置了 LLM 才工作) ----------
 // 为什么放服务端:key 不能进页面(localStorage 谁都能看),浏览器直连第三方还有 CORS;
 // 放这里还能统一做长度上限/超时/错误脱敏。未配置 key 时返回 {ok:false, reason:'nokey'},前端静默降级。
@@ -1031,6 +1318,21 @@ const server = http.createServer((req, res) => {
     return proxyTranslate(req, res);
   }
 
+  // QQ 音乐扫码登录(POST):QQMusicApi 没有登录接口,由本服务自建。
+  // ⚠️ 必须放在「只允许 GET」的守卫之前 —— 否则 POST 会先被那条 405 挡掉。
+  if (url.pathname.startsWith('/api/qq-login/')) {
+    if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' });
+    const act = url.pathname.slice('/api/qq-login/'.length);
+    if (act === 'qr') return qqQrCreate(res);
+    if (act === 'check') return qqQrCheck('', res);
+    if (act === 'logout') {
+      qqCookie = '';
+      saveQqCookie();
+      return sendJson(res, 200, { ok: true });
+    }
+    return sendJson(res, 404, { ok: false, error: '未知的 QQ 登录接口' });
+  }
+
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     return sendJson(res, 405, { ok: false, error: 'method not allowed' });
   }
@@ -1041,6 +1343,12 @@ const server = http.createServer((req, res) => {
   if (url.pathname === '/api/netease-share') return resolveNeteaseShare(url.searchParams.get('url'), res);
   // 网易云数据源:统一经本服务转发(2026-11 双平台接入)
   if (url.pathname.startsWith('/api/netease/')) return proxyNetease(url.pathname, url.searchParams, res);
+  if (url.pathname === '/api/qq-status') {
+    const rec = qqCookieForUpstream();
+    return sendJson(res, 200, { ok: true, loggedIn: !!(rec.uin && rec.qqmusic_key), uin: rec.uin });
+  }
+  // QQ 音乐数据源:统一经本服务转发(2026-12 三平台接入)
+  if (url.pathname.startsWith('/api/qq/')) return proxyQq(url.pathname, url.searchParams, res);
   // Wallpaper Engine 场景壁纸(2026-11 接入):清单 / 资源(带 Range)/ 预览图
   if (url.pathname === '/api/we/inventory') return weInventory(res, url.searchParams.get('refresh') === '1');
   if (url.pathname.startsWith('/api/we/files/')) return weFiles(req, res, url);

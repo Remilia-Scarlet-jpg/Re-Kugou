@@ -1,15 +1,20 @@
 /**
- * 双平台搜索路由(2026-11 用户约定):
- * 1. 优先搜「主平台」——已登录的平台优先;双平台都登录时默认最近登录的那个;
- * 2. 主平台结果必须通过相关性校验(歌名/歌手命中),不达标视为「没有相关结果」;
- * 3. 不达标再到另一平台搜;另一平台未登录时就是匿名搜索(代理不带登录 cookie);
- * 4. 返回结果带 source 字段,UI 据此打来源标记。
+ * 三平台搜索路由(2026-12 扩展 QQ 音乐)。
+ *
+ * 规则(沿用 2026-11 双平台约定):
+ * 1. 优先搜「主平台」——显式选择 > 最近登录 > 默认酷狗;
+ * 2. 主平台结果必须过相关性校验(≥360 = 分词全覆盖),不达标视为「没有相关结果」;
+ * 3. 依次尝试其余平台(按登录优先),仍不达标就把所有结果按相关度合并;
+ * 4. 结果带 source 字段,UI 据此打来源角标。
  */
 import * as api from './api.js';
 import * as netease from './netease.js';
+import * as qq from './qq.js';
 
 const SOURCE_KEY = 'vmp.source.primary.v1';
 const MIN_RELEVANT = 360; // 与 api.rankByRelevance 同口径:分词全覆盖及以上才算相关
+
+export const SOURCES = ['kugou', 'netease', 'qq'];
 
 /** 归一化:全角转半角、小写、去空白与标点(与 api.js 内 rankByRelevance 同款) */
 function normKey(s) {
@@ -46,47 +51,61 @@ export function bestRelevance(songs, keywords) {
 
 /** 平台登录态 */
 export function isSourceLoggedIn(source) {
-  return source === 'netease' ? netease.hasNeteaseLogin() : api.hasLogin();
+  if (source === 'netease') return netease.hasNeteaseLogin();
+  if (source === 'qq') return qq.hasQqLogin();
+  return api.hasLogin();
+}
+
+/** 平台登录时间戳(用于「最近登录优先」) */
+function loginTs(source) {
+  try {
+    if (source === 'netease') return Number(netease.getNeteaseLogin()?.ts) || 0;
+    if (source === 'qq') return Number(qq.getQqLogin()?.ts) || 0;
+    return Number(JSON.parse(localStorage.getItem('vmp.login.v1') || '{}')?.ts) || 0;
+  } catch {
+    return 0;
+  }
 }
 
 /**
- * 主平台判定:显式选择 > 双登录时最近登录 > 唯一登录 > 默认酷狗。
+ * 主平台判定:显式选择 > 最近登录 > 默认酷狗。
  * 用户手动切过音源就尊重选择,直到再切。
  */
 export function getPrimarySource() {
   try {
     const saved = localStorage.getItem(SOURCE_KEY);
-    if (saved === 'kugou' || saved === 'netease') return saved;
+    if (SOURCES.includes(saved)) return saved;
   } catch { /* 存储不可用走默认 */ }
-  let kgTs = 0;
-  try {
-    kgTs = Number(JSON.parse(localStorage.getItem('vmp.login.v1') || '{}')?.ts) || 0;
-  } catch { /* 无酷狗登录 */ }
-  const ne = netease.getNeteaseLogin();
-  const neTs = Number(ne?.ts) || 0;
-  if (ne && (!kgTs || neTs > kgTs)) return 'netease';
-  return 'kugou';
+  let best = 'kugou';
+  let bestTs = 0;
+  for (const s of SOURCES) {
+    const ts = loginTs(s);
+    if (ts > bestTs) {
+      bestTs = ts;
+      best = s;
+    }
+  }
+  return best;
 }
 
 /** 手动指定主平台(null = 恢复自动) */
 export function setPrimarySource(source) {
   try {
-    if (source === 'kugou' || source === 'netease') localStorage.setItem(SOURCE_KEY, source);
+    if (SOURCES.includes(source)) localStorage.setItem(SOURCE_KEY, source);
     else localStorage.removeItem(SOURCE_KEY);
   } catch { /* 存储不可用不影响本次会话 */ }
 }
 
 /** 单平台搜索 */
 async function searchOne(source, keywords) {
-  if (source === 'netease') {
-    const songs = await netease.searchNetease(keywords);
-    return songs.map((s) => ({ ...s, relevance: bestRelevance([s], keywords) }));
-  }
-  const songs = await api.searchSongs(keywords);
+  let songs;
+  if (source === 'netease') songs = await netease.searchNetease(keywords);
+  else if (source === 'qq') songs = await qq.searchQq(keywords);
+  else songs = await api.searchSongs(keywords);
   return songs.map((s) => ({ ...s, relevance: bestRelevance([s], keywords) }));
 }
 
-/** 跨平台去重(同名同歌手视为同一首;主平台结果优先) */
+/** 跨平台去重(同名同歌手视为同一首;先到的优先 = 主平台优先) */
 function dedupe(songs) {
   const seen = new Set();
   const out = [];
@@ -101,38 +120,62 @@ function dedupe(songs) {
 
 /**
  * 跨平台搜索 → {songs, primary, secondary, usedSecondary, fromFallback, error}。
- * 主平台相关结果达标时直接返回;否则去另一平台补搜并按相关度合并排序。
+ * 若主平台相关结果达标,就直接返回;否则依次补搜其余平台并按相关度合并。
+ * 兼容旧字段:secondary 仍返回「首个尝试的次平台」,新增 tried 记录全部尝试顺序。
  */
 export async function searchAcrossPlatforms(keywords) {
   const primary = getPrimarySource();
-  const secondary = primary === 'netease' ? 'kugou' : 'netease';
-  const out = { songs: [], primary, secondary, usedSecondary: false, fromFallback: false, error: '' };
+  const rest = SOURCES.filter((s) => s !== primary);
+  // 次平台顺序:已登录的排前面,同类按登录时间倒序
+  rest.sort((a, b) => {
+    const la = isSourceLoggedIn(a) ? 1 : 0;
+    const lb = isSourceLoggedIn(b) ? 1 : 0;
+    if (la !== lb) return lb - la;
+    return loginTs(b) - loginTs(a);
+  });
+  const out = {
+    songs: [],
+    primary,
+    secondary: rest[0],
+    usedSecondary: false,
+    fromFallback: false,
+    tried: [primary],
+    error: '',
+  };
 
   let first = [];
   try {
     first = await searchOne(primary, keywords);
-  } catch { /* 主平台不可用时仍尝试次平台 */ }
+  } catch { /* 主平台不可用时仍尝试其它平台 */ }
 
-  const firstOk = first.length && bestRelevance(first, keywords) >= MIN_RELEVANT;
-  if (firstOk) {
+  if (first.length && bestRelevance(first, keywords) >= MIN_RELEVANT) {
     out.songs = first;
     return out;
   }
 
-  let second = [];
-  try {
-    second = await searchOne(secondary, keywords);
-  } catch (e) {
-    out.error = String(e?.message || '搜索失败');
+  // 依次补搜,任何一家达标就可以停(保留已拿到的最好结果)
+  let acc = [...first];
+  let satisfied = false;
+  for (const src of rest) {
+    out.tried.push(src);
+    out.usedSecondary = true;
+    try {
+      const got = await searchOne(src, keywords);
+      if (got.length && bestRelevance(got, keywords) >= MIN_RELEVANT) satisfied = true;
+      acc = dedupe([...acc, ...got]);
+    } catch (e) {
+      if (!out.error) out.error = String(e?.message || '搜索失败');
+    }
+    if (satisfied) break;
   }
-  out.usedSecondary = true;
-  // 主平台有弱相关结果也保留在前;次平台结果补在后面,统一按相关度稳定排序
-  out.songs = dedupe([...first, ...second]).sort((a, b) => b.relevance - a.relevance);
-  out.fromFallback = out.songs.length > 0 && second.some((s) => s.relevance >= MIN_RELEVANT);
+  out.songs = acc.sort((a, b) => b.relevance - a.relevance);
+  out.fromFallback = out.songs.length > 0 && out.songs.some((s) => s.source !== primary && s.relevance >= MIN_RELEVANT);
   return out;
 }
 
 /** 来源显示名 */
 export function sourceLabel(source) {
-  return source === 'netease' ? '网易云' : '酷狗';
+  if (source === 'netease') return '网易云';
+  if (source === 'qq') return 'QQ音乐';
+  return '酷狗';
 }

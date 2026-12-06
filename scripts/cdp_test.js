@@ -3041,6 +3041,187 @@ async function newTarget() {
         await poll("document.querySelectorAll('#main .card').length === 0 && JSON.parse(localStorage.getItem('vmp.myplaylists.v1')||'[]').length === 0", 5000));
     });
 
+    // S50 QQ 音乐第三数据源(2026-12 接入):代理链路 / 歌单解析 / 播放权限判定 / 登录入口
+    await step('S50', async () => {
+      // 1) 代理层:搜索 → 详情 → 歌词 → 歌单,全部经 3001 的 /api/qq/* 白名单
+      const qqSearch = await ev(`fetch('/api/qq/search?key=' + encodeURIComponent('晴天') + '&pageSize=5&t=0')
+        .then(r=>r.json()).then(d=>({ok:d.ok,result:d.data?.result,list:(d.data?.data?.list||[]).map(x=>({mid:x.songmid,media:x.strMediaMid,alb:x.albummid,pay:x.pay?.payplay}))}))`);
+      check('S50 代理:搜索可用且带 strMediaMid/albummid',
+        qqSearch?.ok && qqSearch.result === 100 && qqSearch.list.length > 0 && !!qqSearch.list[0].media && !!qqSearch.list[0].alb,
+        JSON.stringify(qqSearch).slice(0, 140));
+      if (!qqSearch?.ok || !qqSearch.list?.length) return;
+      const firstMid = qqSearch.list[0].mid;
+
+      const qqLyric = await ev(`fetch('/api/qq/lyric?songmid=${firstMid}').then(r=>r.json())
+        .then(d=>({ok:d.ok,result:d.data?.result,len:(d.data?.data?.lyric||'').length}))`);
+      check('S50 代理:歌词可用且非空', qqLyric?.ok && qqLyric.result === 100 && qqLyric.len > 50, JSON.stringify(qqLyric));
+
+      const qqPl = await ev(`fetch('/api/qq/songlist?id=3805603854').then(r=>r.json())
+        .then(d=>({ok:d.ok,name:d.data?.data?.dissname,n:(d.data?.data?.songlist||[]).length,media:!!d.data?.data?.songlist?.[0]?.strMediaMid}))`);
+      check('S50 代理:歌单一次取全量(>100 首)', qqPl?.ok && qqPl.n > 100 && qqPl.media, JSON.stringify(qqPl));
+
+      // 2) 歌模型:mapQqSong 输出统一 Song,封面用 albummid 拼
+      const mapped = await ev(`(async()=>{const m=await import('/js/qq.js');
+        const s=m.mapQqSong({songmid:'ABC',strMediaMid:'DEF',songname:'测试',singer:[{name:'歌手'}],albummid:'ALB',interval:200,pay:{payplay:1},size320:1});
+        return {source:s.source,id:s.id,mediaMid:s.mediaMid,img:s.img,dur:s.duration,pay:s.payplay};})()`);
+      check('S50 歌模型:source=qq + mediaMid + albummid 拼封面',
+        mapped?.source === 'qq' && mapped.id === 'ABC' && mapped.mediaMid === 'DEF' &&
+        /T002R500x500M000ALB\.jpg$/.test(mapped.img || '') && mapped.dur === 200 && mapped.pay === 1,
+        JSON.stringify(mapped));
+
+      // 3) 播放权限:免费曲匿名有链,付费曲明确判 vip(不是笼统「播放失败」)
+      const urlFree = await ev(`(async()=>{const a=await import('/js/qq.js');
+        const r=await a.resolveQqUrl({id:'001b3yxJ17AH7C',mediaMid:'000RuUeD41h1wr',payplay:0,size320:0});
+        return {n:(r.urls||[]).length,needsVip:r.needsVip};})()`);
+      check('S50 播放:免费曲匿名可取链', urlFree?.n >= 1, JSON.stringify(urlFree));
+      const urlPaid = await ev(`(async()=>{const a=await import('/js/qq.js');
+        const r=await a.resolveQqUrl({id:'0039MnYb0qxYhV',mediaMid:'003Qui1q2u1Zho',payplay:1,size320:10792943});
+        return {n:(r.urls||[]).length,needsVip:r.needsVip};})()`);
+      check('S50 播放:付费曲判 needsVip(不播放半截/静默失败)', urlPaid?.n === 0 && urlPaid.needsVip === true, JSON.stringify(urlPaid));
+
+      // 4) 统一取链入口按 source 分派,并给出平台专属 VIP 文案
+      const dispatch = await ev(`(async()=>{const a=await import('/js/api.js');
+        const r=await a.resolveSongUrlForPlay({source:'qq',id:'0039MnYb0qxYhV',mediaMid:'003Qui1q2u1Zho',payplay:1,size320:10792943});
+        const p=await import('/js/player.js');
+        return {reason:r.reason, msg:p.player._vipMsg({source:'qq'})};})()`);
+      check('S50 取链:\u4ed8\u8d39\u66f2 reason=vip 且提示指向 QQ 登录',
+        dispatch?.reason === 'vip' && /QQ 音乐|绿钻/.test(dispatch.msg || ''), JSON.stringify(dispatch));
+
+      // 5) 歌单解析:QQ 链接四种形态 + 不影响网易云/酷狗分支
+      const parsed = await ev(`(async()=>{const a=await import('/js/api.js');
+        const q1=a.parsePlaylistInput('https://y.qq.com/n/ryqq/playlist/3805603854');
+        const q2=a.parsePlaylistInput('https://i.y.qq.com/n2/m/share/details/taoge.html?id=8523075134&platform=11');
+        const q3=a.parsePlaylistInput('https://y.qq.com/n/yqq/playlist/7244563411.html');
+        const q4=a.parsePlaylistInput('去看看 https://y.qq.com/n/ryqq/playlist/999888777 。');
+        const ne=a.parsePlaylistInput('https://music.163.com/playlist?id=24381616');
+        const kg=a.parsePlaylistInput('https://www.kugou.com/yy/special/single/123456.html');
+        return {qq:[q1?.qqId,q2?.qqId,q3?.qqId,q4?.qqId], ne:ne?.neteaseId, kg:kg?.id};})()`);
+      check('S50 歌单解析:QQ 四种链接形态都取到 dissid',
+        JSON.stringify(parsed?.qq) === JSON.stringify(['3805603854', '8523075134', '7244563411', '999888777']),
+        JSON.stringify(parsed));
+      check('S50 歌单解析:网易云/酷狗分支未受影响',
+        parsed?.ne === '24381616' && parsed?.kg === '123456', JSON.stringify(parsed));
+
+      // 6) 多源路由:SOURCES 含三平台,sourceLabel 正确
+      const ms = await ev(`(async()=>{const m=await import('/js/multi-source.js');
+        return {sources:m.SOURCES, label:m.sourceLabel('qq'), rel:m.bestRelevance([{name:'晴天',artists:'周杰伦'}],'晴天')};})()`);
+      check('S50 多源:三平台都可选 + 来源名 + 相关度', 
+        Array.isArray(ms?.sources) && ms.sources.length === 3 && ms.sources.includes('qq') &&
+        ms.label === 'QQ音乐' && ms.rel === 1000, JSON.stringify(ms));
+
+      // 7) UI:抽屉与登录弹窗都出现 QQ 音乐入口
+      await openDrawer();
+      const uiOk = await ev(`(()=>{
+        const btn=document.getElementById('login-qq-btn');
+        const tab=document.getElementById('login-tab-qq');
+        return {btn:btn?.textContent||'', tab:tab?.textContent||'', sub:document.getElementById('drawer-user-sub')?.textContent||''};
+      })()`);
+      check('S50 UI:抽屉有 QQ 音乐登录按钮 + 未登录文案含三平台',
+        /QQ/.test(uiOk?.btn || '') && /QQ/.test(uiOk?.sub || '') && /QQ/.test(uiOk?.tab || ''),
+        JSON.stringify(uiOk));
+
+      // 8) 扫码登录接口:出码是 PNG data URL,未扫码回 66(服务端自建 ptlogin2 链路)
+      const qr = await ev(`fetch('/api/qq-login/qr',{method:'POST'}).then(r=>r.json())
+        .then(d=>({ok:d.ok,png:String(d.img||'').startsWith('data:image/png;base64,')}))`);
+      check('S50 登录:QQ 二维码可用(PNG data URL)', qr?.ok === true && qr.png === true, JSON.stringify(qr));
+      const qrCheck = await ev(`fetch('/api/qq-login/check',{method:'POST'}).then(r=>r.json())`);
+      check('S50 登录:未扫码状态码 66', qrCheck?.code === 66, JSON.stringify(qrCheck));
+
+      // 9) 账号页出现第三张卡。用户页入口只在「已登录」时可达(未登录点大标题是开登录弹窗),
+      //    所以这里先写一个假酷狗登录态,验完立即清掉 —— 不碰服务端 cookie。
+      await ev("localStorage.setItem('vmp.login.v1', JSON.stringify({token:'__test__', userid:'900393547', ts:Date.now()}))");
+      await ev("document.getElementById('drawer-user').click()");
+      const userPage = await poll("document.querySelectorAll('.account-card').length === 3", 8000);
+      const cards = await ev(`(()=>({n:document.querySelectorAll('.account-card').length,
+        qq:!!document.getElementById('acct-qq'),
+        btn:document.querySelector('#acct-qq [data-login-platform=qq]')?.textContent||''}))()`);
+      check('S50 账号页:三张账号卡(含 QQ)', userPage && cards?.n === 3 && cards.qq === true && !!cards.btn,
+        JSON.stringify(cards));
+      await ev("localStorage.removeItem('vmp.login.v1')");
+    });
+
+    // S51 安装版窗口控件让位(2026-12-06 先生反馈「未最大化时歌词页顶部遮挡关闭按钮」):
+    // 无边框窗的「─ ✕」是唯一出口,必须压在所有浮层之上,且面板顶部要让出 32px 拖拽条。
+    // 浏览器回归没有 Electron 壳,这里按 electron-shell.js 的产物模拟一份(测完即拆)。
+    await step('S51', async () => {
+      await ev(`(()=>{
+        document.body.dataset.electron = '1';
+        if (!document.getElementById('win-bar')) {
+          const bar = document.createElement('div'); bar.id = 'win-bar';
+          const pill = document.createElement('div'); pill.id = 'win-controls';
+          const mk = (i, t) => { const b = document.createElement('button'); b.id = i; b.className = 'win-btn'; b.textContent = t; return b; };
+          pill.append(mk('win-min', '─'), mk('win-close', '✕'));
+          bar.appendChild(pill); document.body.appendChild(bar);
+        }
+        const d = document.getElementById('lyric-drawer');
+        if (!d.classList.contains('open')) document.getElementById('lyric-toggle').click();
+        return true;})()`);
+      // 抽屉滑入是 280ms 过渡:必须等它真正进入视口再测命中,否则 elementFromPoint 落在视口外
+      await poll(`(()=>{const d=document.getElementById('lyric-drawer');
+        return d.classList.contains('open') && d.getBoundingClientRect().left < innerWidth - 40;})()`, 3000);
+      await sleep(120);
+      const geo = await ev(`(()=>{
+        const R=(s)=>{const e=document.querySelector(s); if(!e) return null; const b=e.getBoundingClientRect();
+          return {x:b.x,y:b.y,right:b.right,bottom:b.bottom,w:b.width,h:b.height};};
+        const inter=(a,b)=> a&&b ? Math.round(Math.max(0, Math.min(a.right,b.right)-Math.max(a.x,b.x))
+          * Math.max(0, Math.min(a.bottom,b.bottom)-Math.max(a.y,b.y))) : 0;
+        const hit=(s)=>{const e=document.querySelector(s); if(!e) return null;
+          const b=e.getBoundingClientRect(); if(!b.width) return null;
+          const t=document.elementFromPoint(Math.round(b.x+b.width/2), Math.round(b.y+b.height/2));
+          return t ? (t.id||t.className||t.tagName) : null;};
+        const win=R('#win-controls'), drawer=R('#lyric-drawer');
+        return {top:Math.round(drawer.y), overlap:inter(win,drawer),
+          hitWinClose:hit('#win-close'), hitTrans:hit('#lyric-trans-btn'), hitLyricClose:hit('#lyric-close'),
+          zWin:getComputedStyle(document.getElementById('win-bar')).zIndex,
+          zDrawer:getComputedStyle(document.getElementById('lyric-drawer')).zIndex};})()`);
+      check('S51 安装版:歌词页顶部让出 32px 窗口拖拽条(top ≥36px)', geo?.top >= 36, JSON.stringify({ top: geo?.top }));
+      check('S51 安装版:窗口控件不被歌词页压住(无重叠 + ─ ✕ 可点)',
+        geo?.overlap === 0 && geo?.hitWinClose === 'win-close' && Number(geo?.zWin) > Number(geo?.zDrawer),
+        JSON.stringify(geo));
+      check('S51 安装版:歌词页自己的「译 / ✕」仍可点',
+        geo?.hitTrans === 'lyric-trans-btn' && geo?.hitLyricClose === 'lyric-close',
+        JSON.stringify({ trans: geo?.hitTrans, close: geo?.hitLyricClose }));
+
+      // 全屏歌词:✕ 同样要让位,不能被窗口按钮盖住(否则全屏里退不出去)
+      await ev("document.getElementById('lyric-full-btn').click()");
+      await poll("document.getElementById('lyric-full').classList.contains('open')", 3000);
+      const full = await ev(`(()=>{
+        const R=(s)=>{const b=document.querySelector(s).getBoundingClientRect();
+          return {x:b.x,y:b.y,right:b.right,bottom:b.bottom};};
+        const inter=(a,b)=> Math.round(Math.max(0, Math.min(a.right,b.right)-Math.max(a.x,b.x))
+          * Math.max(0, Math.min(a.bottom,b.bottom)-Math.max(a.y,b.y)));
+        const hit=(s)=>{const b=document.querySelector(s).getBoundingClientRect();
+          const t=document.elementFromPoint(Math.round(b.x+b.width/2), Math.round(b.y+b.height/2));
+          return t ? (t.id||t.className||t.tagName) : null;};
+        return {overlap:inter(R('#win-controls'), R('#lyric-full-close')),
+          hitFullClose:hit('#lyric-full-close'), hitWinClose:hit('#win-close')};})()`);
+      check('S51 安装版:全屏歌词 ✕ 与窗口按钮互不遮挡',
+        full?.overlap === 0 && full?.hitFullClose === 'lyric-full-close' && full?.hitWinClose === 'win-close',
+        JSON.stringify(full));
+
+      // 纯净模式:标题条自己收起来了,面板应把 32px 还回去
+      const pure = await ev(`(()=>{
+        document.getElementById('lyric-full-close').click();
+        document.getElementById('ui-hide-btn').click();
+        return new Promise((r) => setTimeout(() => {
+          const top = Math.round(document.getElementById('lyric-drawer').getBoundingClientRect().y);
+          const hidden = document.body.classList.contains('ui-hidden');
+          document.getElementById('ui-show-btn').click(); // 先把界面还回来再返回结果
+          r({ top, hidden });
+        }, 400));})()`);
+      await poll("!document.body.classList.contains('ui-hidden')", 2000);
+      check('S51 纯净模式:标题条已收起,歌词页恢复 12px 顶部', pure?.hidden === true && pure?.top === 12, JSON.stringify(pure));
+
+      // 收尾:拆掉模拟壳,恢复浏览器回归环境
+      await ev(`(()=>{
+        const d=document.getElementById('lyric-drawer');
+        if (d.classList.contains('open')) document.getElementById('lyric-close').click();
+        document.getElementById('win-bar')?.remove();
+        delete document.body.dataset.electron;
+        return true;})()`);
+      await poll("!document.getElementById('lyric-drawer').classList.contains('open') && !document.getElementById('win-bar')", 3000);
+    });
+
     // S9 控制台/异常审计(始终执行,环境噪声豁免见 isEnvNoise)
     const errs = [...cdp.exceptions, ...cdp.consoleErrors].filter((e) => !isEnvNoise(e));
     check('S9 全程无未捕获异常/控制台报错', errs.length === 0, errs.slice(0, 3).join(' | '));

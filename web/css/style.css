@@ -478,7 +478,11 @@ img { -webkit-user-drag: none; }
   padding: 14px 16px 24px;
   scrollbar-width: thin;
   scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+  /* 底部留出 .side-tip(2 行 ≈52px)的高度:滚到底时最后一张卡的名字/副标题
+     不会被提示文字压住(2026-12-06 实测截图定位) */
+  scroll-padding-bottom: 60px;
 }
+.main > :last-child { margin-bottom: 56px; }
 .main::-webkit-scrollbar { width: 6px; }
 .main::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.16); border-radius: 3px; }
 
@@ -926,6 +930,13 @@ body.queue-dragging { user-select: none; }
   max-width: 540px;
   margin: 0 auto 18px;
 }
+/* 输入行独占一行:分享链接动辄 100+ 字符,和按钮挤在同一行只剩 140px,
+   用户粘完看不到自己粘了什么(2026-12-06 实测)。 */
+.my-add .my-input-row {
+  display: flex;
+  gap: 8px;
+  width: 100%;
+}
 .my-add input {
   flex: 1;
   min-width: 0;
@@ -949,6 +960,7 @@ body.queue-dragging { user-select: none; }
   color: #fff;
   font-size: 14px;
   transition: filter 0.15s;
+  flex: 0 0 auto;
 }
 .my-add button:hover { filter: brightness(1.1); }
 .my-add button:disabled { opacity: 0.6; cursor: default; }
@@ -1406,7 +1418,7 @@ input[type="range"]:disabled { opacity: 0.35; cursor: default; }
 .platform-btn.logged { color: rgba(0, 245, 212, 0.85); background: rgba(0, 245, 212, 0.10); }
 .platform-login-row { display: flex; gap: 8px; margin-top: 9px; }
 .platform-login-row .platform-btn { flex: 1; }
-/* 来源角标:酷狗薄荷 / 网易云红,只在在线歌曲上出现 */
+/* 来源角标:酷狗薄荷 / 网易云红 / QQ 金,只在在线歌曲上出现 */
 .src-tag {
   display: inline-block;
   margin-left: 7px;
@@ -1420,6 +1432,7 @@ input[type="range"]:disabled { opacity: 0.35; cursor: default; }
 }
 .src-kugou { color: rgba(0, 245, 212, 0.9); background: rgba(0, 245, 212, 0.12); }
 .src-netease { color: rgba(255, 128, 128, 0.95); background: rgba(255, 88, 88, 0.15); }
+.src-qq { color: rgba(244, 210, 138, 0.95); background: rgba(244, 210, 138, 0.14); }
 .search-src-hint {
   margin: 0 0 10px;
   padding: 7px 12px;
@@ -1835,7 +1848,10 @@ input[type="range"]:disabled { opacity: 0.35; cursor: default; }
   position: fixed;
   top: 0; left: 0; right: 0;
   height: 32px;
-  z-index: 2; /* 高于 .app(z1)/canvas → 照常可点 */
+  /* 无边框窗口没有系统标题栏,「─ ✕」是唯一出口 → 必须压在所有页面浮层之上
+     (歌词抽屉 z5 / 全屏歌词 z6),否则面板一开就点不到关闭按钮;
+     仍低于 toast(50)/弹窗(60),不抢临时浮层的视觉。 */
+  z-index: 7;
   -webkit-app-region: drag;
   pointer-events: auto;
   display: flex;
@@ -1868,6 +1884,19 @@ input[type="range"]:disabled { opacity: 0.35; cursor: default; }
 }
 .win-btn:hover { background: rgba(255, 255, 255, .10); color: #fff; }
 #win-close:hover { background: rgba(255, 107, 157, .28); color: #fff; }
+/* 安装版面板让位:顶部 32px 是拖拽条 + 窗口控件(─ ✕),面板若仍从 12px 起,
+   窗口一窄(非最大化)歌词页/抽屉页的头部就正好压在关闭按钮上 —— 面板整体下移到 44px,
+   与 32px 条留 12px 间隙;全屏歌词的 ✕ 与内容同理(否则退出按钮被窗口按钮盖住)。
+   浏览器版没有 #win-bar、body 不带 data-electron,规则完全不生效。 */
+body[data-electron="1"] .lyric-drawer,
+body[data-electron="1"] .right-drawer { top: 44px; }
+body[data-electron="1"] .lyric-full {
+  padding-top: calc(88px + env(safe-area-inset-top, 0px));
+}
+body[data-electron="1"] .lyric-full-close { top: calc(44px + env(safe-area-inset-top, 0px)); }
+/* 纯净模式把标题条整条收起了(opacity 0 + 不可点),面板不必再让位,把 32px 还回去 */
+body.ui-hidden[data-electron="1"] .lyric-drawer { top: 12px; }
+body.ui-hidden[data-electron="1"] .right-drawer { top: 20px; }
 
 /* ============ 面板左右拉伸(拖拽左边缘) ============ */
 /* 2026-11-16 先生要求:抽屉页与歌词页都能拖左边缘改宽度 ——

@@ -28,10 +28,11 @@
       </div>
       <div class="drawer-user" id="drawer-user" title="登录状态">
         <div class="drawer-user-title" id="drawer-user-title">未登录</div>
-        <div class="drawer-user-sub" id="drawer-user-sub">酷狗 / 网易云 任选一个平台扫码登录</div>
+        <div class="drawer-user-sub" id="drawer-user-sub">酷狗 / 网易云 / QQ音乐 任选一个平台扫码登录</div>
         <div class="platform-login-row">
           <button class="platform-btn" id="login-kugou-btn" data-platform="kugou">酷狗登录</button>
           <button class="platform-btn" id="login-netease-btn" data-platform="netease">网易云登录</button>
+          <button class="platform-btn" id="login-qq-btn" data-platform="qq">QQ音乐登录</button>
         </div>
       </div>
       <!-- 搜索(2026-11-25 先生要求):平时收起成一个按钮,点开才展开输入行;
@@ -74,7 +75,7 @@
             <button data-view="my" class="nav-item"><span class="nav-ico">📁</span>我的歌单</button>
           </nav>
           <main class="main" id="main"></main>
-          <div class="side-tip">数据来自本地酷狗 API<br>仅供学习交流</div>
+          <div class="side-tip">数据来自本地酷狗 / 网易云 / QQ音乐 API<br>仅供学习交流,尊重版权</div>
         </div>
         <div class="drawer-pane" id="queue-pane" hidden>
           <div class="queue-view" id="queue-view"></div>
@@ -150,7 +151,7 @@
 
   <div class="toasts" id="toasts"></div>
 
-  <!-- 扫码登录弹窗(双平台:顶部切换酷狗/网易云) -->
+  <!-- 扫码登录弹窗(三平台:顶部切换酷狗/网易云/QQ音乐) -->
   <div class="login-modal" id="login-modal">
     <div class="login-box">
       <div class="login-head">
@@ -160,6 +161,7 @@
       <div class="login-platform-switch">
         <button class="platform-pill active" id="login-tab-kugou" data-platform="kugou">酷狗</button>
         <button class="platform-pill" id="login-tab-netease" data-platform="netease">网易云</button>
+        <button class="platform-pill" id="login-tab-qq" data-platform="qq">QQ音乐</button>
       </div>
       <img id="qr-img" class="qr-img" alt="登录二维码">
       <div class="qr-status" id="qr-status">正在获取二维码…</div>
