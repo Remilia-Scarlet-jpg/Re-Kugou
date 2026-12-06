@@ -3,7 +3,7 @@
 > **零依赖原生 ES 模块音乐播放器** —— 把音乐变成看得见的东西。
 > 3D 粒子视觉 / 三平台曲库 / 双语歌词 + AI 翻译 / 桌面歌词 —— 双击即用，无需构建。
 
-`v1.2.3` · Node.js ≥ 18 · Windows 桌面（Electron 可选）· MIT License
+`v1.2.4` · Node.js ≥ 18 · Windows 桌面（Electron 可选）· MIT License
 
 ![RE:KG 主界面](docs/media/00-hero.jpg)
 

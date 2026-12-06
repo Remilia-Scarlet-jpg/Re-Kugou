@@ -1,7 +1,7 @@
 {
   "name": "star-music",
   "productName": "REKG",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "private": true,
   "description": "RE:KG - 可视化音乐播放器(酷狗/网易云/QQ音乐数据源,仅供学习交流)",
   "author": "vmp",
