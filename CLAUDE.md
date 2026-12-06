@@ -120,8 +120,8 @@
 
 ## 测试约定
 
-- `node scripts/cdp_test.js` — Node 24 零依赖 WebSocket CDP 驱动,需双服务运行 + Chrome;当前 **429 项**(S51 安装版窗口控件让位 +7;S50 QQ 音乐第三数据源 +14;S49 工坊视频壁纸 +5;S47 歌曲展示切换 + 自定义队列 +14;S45 场景壁纸 +4;删安卓后 S36 −1、S44 配色与作用范围 +4;⚠️ 源码里 `grep "check\('"` 与运行分母存在历史累计差额,**一律以实际运行输出的分母为准**,早退分支可能少几项:上游短链只回 10 首时 S8b/S18 会各少几项)。**各 S 段(S1–S50)逐条覆盖明细**已归档到 `docs/CHANGELOG-ARCHIVE.md` 的「测试段明细」;本节只留每次都要守的约定(见下几条)。
-- **安装版验证**:`REKG_ALLOW_DEBUG=1` + `--remote-debugging-port=9229` 启动安装版 + `VMP_CDP_USE_EXISTING=1 node scripts/cdp_test.js`(Chrome 回归 + 安装版同 429 项双绿为交付标准;项数口径见上);**不带 REKG_ALLOW_DEBUG 时 9229 会被 strip**(CDP attach 失败先查该环境变量);attachTarget 已带重试(Electron 新 BrowserWindow 的 target 上 /json/list 有竞态,重开小窗偶发找不到)
+- `node scripts/cdp_test.js` — Node 24 零依赖 WebSocket CDP 驱动,需双服务运行 + Chrome;当前 **443 项**(S53 歌词区头部钉住 +5;S52 检查更新 +9;S51 安装版窗口控件让位 +7;S50 QQ 音乐第三数据源 +14;S49 工坊视频壁纸 +5;S47 歌曲展示切换 + 自定义队列 +14;S45 场景壁纸 +4;删安卓后 S36 −1、S44 配色与作用范围 +4;⚠️ 源码里 `grep "check\('"` 与运行分母存在历史累计差额,**一律以实际运行输出的分母为准**,早退分支可能少几项:上游短链只回 10 首时 S8b/S18 会各少几项)。**各 S 段(S1–S53)逐条覆盖明细**已归档到 `docs/CHANGELOG-ARCHIVE.md` 的「测试段明细」;本节只留每次都要守的约定(见下几条)。
+- **安装版验证**:`REKG_ALLOW_DEBUG=1` + `--remote-debugging-port=9229` 启动安装版 + `VMP_CDP_USE_EXISTING=1 node scripts/cdp_test.js`(Chrome 回归 + 安装版同 443 项双绿为交付标准;项数口径见上);**不带 REKG_ALLOW_DEBUG 时 9229 会被 strip**(CDP attach 失败先查该环境变量);attachTarget 已带重试(Electron 新 BrowserWindow 的 target 上 /json/list 有竞态,重开小窗偶发找不到)
 - 测试要求**未登录态**(S10 走二维码弹窗路径);已登录态跑会因「点登录=退出确认」而失败
 - .state-box 类 = 加载态与错误空态共用 → 轮询等待错误态时须排除含 .spinner 的加载态
 - 操作 .nav-item/#search-input 前必须先 openDrawer()
@@ -130,6 +130,8 @@
 - 新功能 = 新增 S 段;跨页面状态用 `window.__APP_*` 标记暴露给测试
 
 ## 近期变更与不变量(2026-09 ~ 2026-11)
+
+- **检查更新(2026-12-06 先生要求,版本不变更 · 仍 1.2.3)**:设置页「关于」组新增「检查更新」+「前往下载」,数据走 **GitHub Releases API**(默认仓库 `Remilia-Scarlet-jpg/Re-Kugou`,可用 `REKG_UPDATE_REPO` 覆盖)。⚠️ **只做提示 + 打开 Release 页,不下载不安装**(先生明确;「更新公告摘要」以后可能做,现在不做)。要点:①**服务端查询,页面不直连 GitHub** —— `GET /api/update-check[?refresh=1]` 返回 `{ok,current,latest,hasUpdate,url,publishedAt,checkedAt}`;`server.js` 用 `node:https` 请求 `api.github.com/repos/<repo>/releases/latest`(8s 超时;404 → 「仓库还没有发布 Release」,403/429 → 「访问过于频繁」);**10 分钟内存缓存**(匿名 API 60 次/小时,进设置页就会查),`refresh=1` 强制重查 ②**当前版本唯一来源 = 根 `package.json` 的 version**(服务端 `require('./package.json')`;**安装版打包后 asar 根目录仍有它**,实测取到 1.2.3;不要改成经 IPC 拿 `app.getVersion()` —— 那是 `app:cache-info` 的字段,服务端子进程拿不到)③**版本比较必须分段数值比**(`compareVersion`:`1.2.9 < 1.2.10`,字符串比会反),`v` 前缀 / 预发布后缀按「非数字段记 0」容错 ④前端 `web/js/update.js` 暴露 `compareVersions` + `fetchUpdateInfo`;`settings.js` 的 `checkUpdate` 每次进设置页自动跑一次(命中缓存即回),手动按钮走 `refresh=1`,状态写 `#set-update-state[data-state]`(checking / latest / update / error),并同步 `window.__APP_UPDATE = {state,text,last}` 供测试 ⑤**「前往下载」只在 `hasUpdate=true` 时显示**,点击经 `preload.vmpShell.openExternal(url)` → 主进程 `app:open-external`,**主机白名单只放行 https + github.com**(渲染进程被注入也不能借主进程打开任意链接);浏览器版无此 API → `window.open(url,'_blank','noopener')` ⑥失败不抛异常:超时 / 断网 / 404 都转中文文案挂在状态行,按钮保持可重试。测试 S52 九项
 
 - **安装版窗口控件让位(2026-12-06 先生反馈「未最大化时歌词页顶部遮挡安装版关闭按钮」)**:无边框窗没有系统标题栏,`#win-bar` 的「─ ✕」是**唯一出口**,而它原先 `z-index: 2` —— 低于歌词抽屉(z5)与全屏歌词(z6),窗口一窄(非最大化)面板头部正好覆盖关闭按钮,点下去命中的是歌词页而不是窗口按钮。修法三条:①`#win-bar` z-index 2 → **7**(压过 z5/z6,仍低于 toast 50 / 弹窗 60,不抢临时浮层);②`body[data-electron="1"]` 下 `.lyric-drawer` / `.right-drawer` 顶部从 12/20px 让位到 **44px**(32px 拖拽条 + 12px 间隙),`.lyric-full` 的 `padding-top` 与 `.lyric-full-close` 的 `top` 同步 +32px,**否则全屏歌词里退不出去**;③纯净模式(`body.ui-hidden`)窗口条自己已收起,面板恢复原 12/20px 不多留白。浏览器版没有 `#win-bar`、body 不带 `data-electron`,规则完全不生效。测试 S51 七项(顶部让位 / 窗口控件不被压住且可点 / 歌词页自己的「译 ✕」仍可点 / 全屏 ✕ 互不遮挡 / 纯净模式恢复 12px)。⚠️ 命中测试必须等抽屉 280ms 滑入结束再 `elementFromPoint`,否则落在视口外读回 null。
 

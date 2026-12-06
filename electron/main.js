@@ -9,7 +9,7 @@
  * 桌词小窗:setWindowOpenHandler 拦截 window.open('/desktop-lyrics.html'),
  * 覆写为无边框透明置顶 BrowserWindow;页面内 moveBy 拖动/7s 自关逻辑零改动。
  */
-const { app, BrowserWindow, Menu, dialog, ipcMain, utilityProcess, screen, session } = require('electron');
+const { app, BrowserWindow, Menu, dialog, ipcMain, utilityProcess, screen, session, shell } = require('electron');
 const http = require('node:http');
 const net = require('node:net');
 const path = require('node:path');
@@ -451,6 +451,23 @@ ipcMain.handle('app:cache-dir-choose', async () => {
     fs.writeFileSync(CACHE_DIR_FILE, JSON.stringify({ dir }, null, 2), 'utf8');
     customCacheDir = dir;
     return { ok: true, dir, restart: true };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+});
+
+// ---------- 检查更新:用系统浏览器打开 Release 页 ----------
+// 页面只能传 URL 过来,主机必须显式白名单(否则渲染进程一旦被注入就能借主进程打开任意链接)
+const OPEN_EXTERNAL_HOSTS = new Set(['github.com', 'www.github.com']);
+ipcMain.handle('app:open-external', async (_e, url) => {
+  let u;
+  try { u = new URL(String(url || '')); } catch { return { ok: false, error: 'bad url' }; }
+  if (u.protocol !== 'https:' || u.username || u.password || !OPEN_EXTERNAL_HOSTS.has(u.hostname)) {
+    return { ok: false, error: 'blocked' };
+  }
+  try {
+    await shell.openExternal(u.toString());
+    return { ok: true };
   } catch (e) {
     return { ok: false, error: String(e?.message || e) };
   }

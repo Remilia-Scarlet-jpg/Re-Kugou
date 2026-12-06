@@ -28,4 +28,6 @@ contextBridge.exposeInMainWorld('vmpShell', {
   cacheInfo: () => ipcRenderer.invoke('app:cache-info'),
   cacheClear: () => ipcRenderer.invoke('app:cache-clear'),
   cacheChooseDir: () => ipcRenderer.invoke('app:cache-dir-choose'),
+  // 检查更新:用系统浏览器打开 Release 页(主进程按主机白名单校验,只放行 github.com)
+  openExternal: (url) => ipcRenderer.invoke('app:open-external', url),
 });

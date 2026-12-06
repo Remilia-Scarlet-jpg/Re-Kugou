@@ -1297,6 +1297,88 @@ async function wePreview(req, res, url) {
   sendFileRange(req, res, abs);
 }
 
+// ---------- 检查更新(GitHub Releases) ----------
+// 只回答「有没有新版本」,下载/安装都交给浏览器打开 Release 页(先生 2026-12-06 定调)。
+// 版本号唯一来源 = package.json(安装版打包后仍在 app.asar 根目录,require 可直接读)。
+const UPDATE_REPO = process.env.REKG_UPDATE_REPO || 'Remilia-Scarlet-jpg/Re-Kugou';
+const APP_VERSION = (() => {
+  try { return String(require('./package.json').version || '').trim(); } catch { return ''; }
+})();
+
+/** v1.2.3 → [1,2,3];非数字段按 0 处理(1.2.3-beta → [1,2,3]) */
+function versionParts(v) {
+  return String(v || '').trim().replace(/^v/i, '').split('.').map((s) => {
+    const m = /^\d+/.exec(s);
+    return m ? Number(m[0]) : 0;
+  });
+}
+
+/** a>b → 1,a<b → -1,相等 → 0(分段数值比较,勿用字符串比较) */
+function compareVersion(a, b) {
+  const pa = versionParts(a);
+  const pb = versionParts(b);
+  const n = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < n; i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d) return d > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
+const UPDATE_TTL = 10 * 60 * 1000; // 手动重查不必每次都打 GitHub(匿名 60 次/小时)
+const updateCache = { at: 0, value: null };
+
+function fetchLatestRelease(cb) {
+  let done = false;
+  const once = (err, data) => { if (done) return; done = true; cb(err, data); };
+  const req = https.request({
+    host: 'api.github.com',
+    path: `/repos/${UPDATE_REPO}/releases/latest`,
+    method: 'GET',
+    headers: { 'User-Agent': 'REKG-UpdateCheck', Accept: 'application/vnd.github+json' },
+    timeout: 8000,
+  }, (r) => {
+    let buf = '';
+    r.setEncoding('utf8');
+    r.on('data', (d) => { if (buf.length < 200000) buf += d; });
+    r.on('end', () => {
+      if (r.statusCode === 404) return once({ error: '仓库还没有发布 Release' });
+      if (r.statusCode === 403 || r.statusCode === 429) return once({ error: 'GitHub 接口访问过于频繁,请稍后再试' });
+      if (r.statusCode !== 200) return once({ error: `GitHub 返回 ${r.statusCode}` });
+      let data;
+      try { data = JSON.parse(buf); } catch { return once({ error: 'GitHub 返回内容无法解析' }); }
+      once(null, data);
+    });
+  });
+  req.on('timeout', () => req.destroy(new Error('timeout')));
+  req.on('error', (e) => once({ error: e?.message === 'timeout' ? '请求 GitHub 超时' : '连不上 GitHub(网络或代理问题)' }));
+  req.end();
+}
+
+function checkUpdate(res, refresh) {
+  const current = APP_VERSION || '0.0.0';
+  if (!refresh && updateCache.value && Date.now() - updateCache.at < UPDATE_TTL) {
+    return sendJson(res, 200, { ...updateCache.value, cached: true });
+  }
+  fetchLatestRelease((err, data) => {
+    if (err) return sendJson(res, 200, { ok: false, current, error: err.error });
+    const latest = String(data.tag_name || data.name || '').trim().replace(/^v/i, '');
+    const url = String(data.html_url || '').trim() || `https://github.com/${UPDATE_REPO}/releases/latest`;
+    const payload = {
+      ok: true,
+      current,
+      latest,
+      hasUpdate: !!latest && compareVersion(latest, current) > 0,
+      url,
+      publishedAt: data.published_at || '',
+      checkedAt: new Date().toISOString(),
+    };
+    updateCache.at = Date.now();
+    updateCache.value = payload;
+    sendJson(res, 200, payload);
+  });
+}
+
 const server = http.createServer((req, res) => {
   let url;
   try {
@@ -1349,6 +1431,8 @@ const server = http.createServer((req, res) => {
   }
   // QQ 音乐数据源:统一经本服务转发(2026-12 三平台接入)
   if (url.pathname.startsWith('/api/qq/')) return proxyQq(url.pathname, url.searchParams, res);
+  // 检查更新(设置页):只回版本信息,下载入口交给前端打开 Release 页
+  if (url.pathname === '/api/update-check') return checkUpdate(res, url.searchParams.get('refresh') === '1');
   // Wallpaper Engine 场景壁纸(2026-11 接入):清单 / 资源(带 Range)/ 预览图
   if (url.pathname === '/api/we/inventory') return weInventory(res, url.searchParams.get('refresh') === '1');
   if (url.pathname.startsWith('/api/we/files/')) return weFiles(req, res, url);

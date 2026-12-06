@@ -315,8 +315,27 @@ export class LyricsView {
     const target = this.bodyEl.querySelector(`[data-i="${idx}"]`);
     if (target) {
       target.classList.add('active');
-      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      this._centerOn(target);
     }
+  }
+
+  /**
+   * 把某一行滚到歌词区正中间。
+   *
+   * ⚠️ 2026-12-06 根因修复:原来用 `scrollIntoView({block:'center'})`,它会把**所有**
+   * 可滚动祖先一起滚 —— 歌词抽屉是 `overflow:hidden` 但仍是 scroll container,
+   * 于是拖进度条/自动跟随的时候整个抽屉被滚走,头部的封面与歌名被推到卡片外
+   * (非最大化窗口下最明显,表现为「封面和歌名不见了」)。这里只手算 bodyEl 的 scrollTop,
+   * 祖先一格都不动。behavior 默认 'auto':拖进度条是连续跳变,smooth 会排队打架。
+   */
+  _centerOn(target, behavior = 'auto') {
+    const body = this.bodyEl;
+    if (!body) return;
+    const bodyRect = body.getBoundingClientRect();
+    const tgtRect = target.getBoundingClientRect();
+    // 目标相对当前滚动位置的偏移 → 减去「让它在可视区垂直居中」所需的偏移
+    const delta = (tgtRect.top - bodyRect.top) - (body.clientHeight - tgtRect.height) / 2;
+    body.scrollTo({ top: body.scrollTop + delta, behavior });
   }
 
   clear() {

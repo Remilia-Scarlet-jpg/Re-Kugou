@@ -1182,6 +1182,8 @@ input[type="range"]:disabled { opacity: 0.35; cursor: default; }
   padding: 16px 18px;
   font-size: 14px;
   font-weight: 600;
+  /* 头部永不被压缩:flex 子项默认 shrink:1,窄窗时会先挤头部再挤歌词区 */
+  flex: 0 0 auto;
 }
 /* 窄面板:标题让位收缩,按钮永不被压扁(否则「译/大字/✕」会互相重叠、点不准) */
 .lyric-head > .chip { flex: 0 0 auto; }
@@ -1219,9 +1221,21 @@ input[type="range"]:disabled { opacity: 0.35; cursor: default; }
   min-height: 0; /* 显式归零:flex 自动最小尺寸在部分内核不归零时,内容会撑出容器(歌词压到播放条) */
   overflow-y: auto;
   overscroll-behavior: contain; /* 惯性滚动不外传,滚动止于歌词区内 */
-  padding: 40vh 20px 40vh;
+  /* ⚠️ 2026-12-06 根因修复:上下留白原本是 padding:40vh 20px 40vh,但 flex 子项的
+     border-box 在计 padding 时会把自身高度算成「padding 总高」(窄窗 418px),而不是
+     容器剩余空间(326px)—— 抽屉因此被撑出一个滚动条,歌词区也超出卡片底边。
+     改成 `padding:0 20px` + 首尾 spacer 伪元素:留白照旧、加进 scrollHeight,
+     但不再参与 flex 尺寸计算。 */
+  padding: 0 20px;
   scrollbar-width: thin;
   scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+}
+/* 首尾呼吸区:让第一行和最后一行也能滚到视觉中央(等价原 40vh padding,但不吃 flex 高度) */
+.lyric-body::before,
+.lyric-body::after {
+  content: '';
+  display: block;
+  height: 40vh;
 }
 .lyric-line {
   padding: 9px 12px;

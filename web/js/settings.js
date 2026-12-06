@@ -6,9 +6,10 @@
  * 并提示「网页版缓存由浏览器管理」。
  */
 import { player } from './player.js';
+import { fetchUpdateInfo } from './update.js';
 
 const TRANS_KEY = 'vmp.lyricTrans.v1';
-const FALLBACK_VERSION = '1.1.9';
+const FALLBACK_VERSION = '1.2.3';
 
 let el = {};
 let toastFn = (msg, warn) => {};
@@ -56,7 +57,7 @@ async function refreshCacheInfo() {
     if (!info?.ok) return;
     renderDir(info.dir, info.custom);
     el.cacheSize.textContent = `${info.size} MB`;
-    if (info.version) el.version.textContent = info.version;
+    if (info.version) el.version.textContent = `v${info.version}`;
     el.chooseDir.disabled = false;
     el.hint.textContent = '更改缓存位置后需重启应用生效；缓存目录只存放播放过的音频片段与页面资源。';
   } catch {
@@ -64,9 +65,64 @@ async function refreshCacheInfo() {
   }
 }
 
-/** 导出:切到设置页时刷新一次(缓存大小/译文条数会变) */
+/** 导出:切到设置页时刷新一次(缓存大小/译文条数会变,更新检查走 10 分钟缓存) */
 export function refreshSettings() {
-  if (el.root) refreshCacheInfo();
+  if (!el.root) return;
+  refreshCacheInfo();
+  checkUpdate({ auto: true });
+}
+
+// ---------- 检查更新 ----------
+// 只提示 + 打开 Release 页,不下载不安装;结果同时挂到 window.__APP_UPDATE 供测试断言
+function setUpdateState(state, text, detail) {
+  if (!el.updateState) return;
+  el.updateState.dataset.state = state;
+  el.updateState.textContent = text || '';
+  el.updateState.title = detail || '';
+  // 合并写入(别整个覆盖,last 里存着检查结果供「前往下载」用)
+  window.__APP_UPDATE = { ...(window.__APP_UPDATE || {}), state, text: text || '' };
+}
+
+async function checkUpdate({ auto = false } = {}) {
+  if (el.updateBtn) el.updateBtn.disabled = true;
+  if (!auto) setUpdateState('checking', '正在检查…');
+  const info = await fetchUpdateInfo({ refresh: !auto });
+  if (el.updateBtn) el.updateBtn.disabled = false;
+  // 合并写入:auto 模式没走 setUpdateState,这里不能假设对象已存在
+  window.__APP_UPDATE = { ...(window.__APP_UPDATE || {}), last: info };
+
+  if (info?.ok === false) {
+    setUpdateState('error', `检查失败：${info.error || '未知原因'}`, info.error);
+    return info;
+  }
+  if (!info?.latest) {
+    setUpdateState('error', '检查失败：未取到版本号');
+    return info;
+  }
+  if (info.current) el.version.textContent = `v${info.current}`;
+  if (info.hasUpdate) {
+    if (el.updateOpen) el.updateOpen.hidden = false;
+    setUpdateState('update', `发现新版本 v${info.latest}（当前 v${info.current}）`, info.url);
+  } else {
+    if (el.updateOpen) el.updateOpen.hidden = true;
+    setUpdateState('latest', `已是最新（v${info.current}）`);
+  }
+  return info;
+}
+
+async function openRelease() {
+  const url = window.__APP_UPDATE?.last?.url;
+  if (!url) {
+    toastFn('版本信息还没有取到，请先点「检查更新」', true);
+    return;
+  }
+  const shell = window.vmpShell || {};
+  if (typeof shell.openExternal === 'function') {
+    const r = await shell.openExternal(url);
+    if (!r?.ok) toastFn('打开下载页失败：' + (r?.error || '未知错误'), true);
+    return;
+  }
+  window.open(url, '_blank', 'noopener');
 }
 
 async function chooseDir() {
@@ -148,12 +204,17 @@ export function initSettingsPane(container, { toast } = {}) {
         <div class="settings-group-title">关于</div>
         <div class="settings-row">
           <div class="settings-label">版本</div>
-          <div class="settings-value" id="set-version">${FALLBACK_VERSION}</div>
+          <div class="settings-value" id="set-version">v${FALLBACK_VERSION}</div>
         </div>
         <div class="settings-row">
           <div class="settings-label">数据源</div>
-          <div class="settings-value">酷狗音乐 + 网易云音乐（本地 API）</div>
+          <div class="settings-value">酷狗音乐 + 网易云音乐 + QQ 音乐（本地 API）</div>
         </div>
+        <div class="settings-actions">
+          <button class="chip" id="set-update-check">检查更新</button>
+          <button class="chip" id="set-update-open" hidden>前往下载</button>
+        </div>
+        <div class="settings-hint" id="set-update-state">进入设置页时自动检查一次</div>
       </div>
     </div>`;
   el.cacheDir = container.querySelector('#set-cache-dir');
@@ -163,8 +224,13 @@ export function initSettingsPane(container, { toast } = {}) {
   el.transCount = container.querySelector('#set-trans-count');
   el.chooseDir = container.querySelector('#set-cache-choose');
   el.version = container.querySelector('#set-version');
+  el.updateBtn = container.querySelector('#set-update-check');
+  el.updateOpen = container.querySelector('#set-update-open');
+  el.updateState = container.querySelector('#set-update-state');
   container.querySelector('#set-cache-refresh')?.addEventListener('click', refreshCacheInfo);
   el.chooseDir?.addEventListener('click', chooseDir);
   container.querySelector('#set-clear-btn')?.addEventListener('click', clearCache);
+  el.updateBtn?.addEventListener('click', () => checkUpdate());
+  el.updateOpen?.addEventListener('click', openRelease);
   refreshCacheInfo();
 }

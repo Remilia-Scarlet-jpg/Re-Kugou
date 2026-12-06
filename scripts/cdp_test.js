@@ -3222,6 +3222,152 @@ async function newTarget() {
       await poll("!document.getElementById('lyric-drawer').classList.contains('open') && !document.getElementById('win-bar')", 3000);
     });
 
+    // S52 检查更新(2026-12-06 先生要求):设置页「关于」组手动检查 GitHub Releases,
+    // 只提示 + 打开下载页,不下载不安装。服务端 10 分钟缓存,refresh=1 强制重查。
+    await step('S52', async () => {
+      await openDrawer();
+      await ev("document.querySelector('.drawer-tab-btn[data-tab=settings]').click()");
+      const ui = await ev(`(()=>{const g=document.getElementById('settings-pane');
+        return {btn:!!document.getElementById('set-update-check'),
+          open:!!document.getElementById('set-update-open'),
+          openHidden:document.getElementById('set-update-open')?.hidden,
+          state:document.getElementById('set-update-state')?.textContent||'',
+          ver:document.getElementById('set-version')?.textContent||''};})()`);
+      check('S52 设置页:关于组有「检查更新」按钮', ui?.btn === true, JSON.stringify(ui));
+      check('S52 设置页:版本号显示 v1.2.3', /^v\d+\.\d+\.\d+$/.test(ui?.ver || '') && ui.ver === 'v1.2.3', ui?.ver);
+
+      // 1) 自动检查:进设置页就会打一次(命中服务端缓存也算)
+      const auto = await poll("window.__APP_UPDATE && window.__APP_UPDATE.state && window.__APP_UPDATE.state !== 'checking'", 20000);
+      check('S52 自动检查:进设置页后状态落定(非 checking)', auto === true, await ev("JSON.stringify(window.__APP_UPDATE||{})"));
+
+      // 2) 服务端接口:字段齐全 + 版本比较口径
+      const api = await ev("fetch('/api/update-check?refresh=1').then(r=>r.json())");
+      check('S52 接口:返回 current/latest/hasUpdate/url',
+        api?.ok === true && typeof api.current === 'string' && typeof api.latest === 'string' &&
+        typeof api.hasUpdate === 'boolean' && /^https:\/\/github\.com\//.test(api.url || ''),
+        JSON.stringify({ ok: api?.ok, current: api?.current, latest: api?.latest, hasUpdate: api?.hasUpdate, url: api?.url }));
+      check('S52 接口:当前版本 = package.json(1.2.3)', api?.current === '1.2.3', api?.current);
+
+      // 3) 前端版本比较(纯函数,不联网):分段数值比 + 前缀/后缀容错
+      const cmp = await ev(`(async()=>{const u=await import('/js/update.js');
+        return [u.compareVersions('1.2.4','1.2.3'), u.compareVersions('1.2.3','1.2.3'),
+          u.compareVersions('1.2.9','1.2.10'), u.compareVersions('v1.3.0','1.2.3'),
+          u.compareVersions('1.2.3-beta','1.2.3')];})()`);
+      check('S52 版本比较:1.2.4>1.2.3 / 相等 / 1.2.9<1.2.10 / v 前缀 / 预发布后缀忽略',
+        JSON.stringify(cmp) === JSON.stringify([1, 0, -1, 1, 0]), JSON.stringify(cmp));
+
+      // 4) 手动检查按钮:点击 → 请求发出 → 状态文案回填
+      const manual = await ev(`(()=>{window.__APP_UPDATE = null;
+        document.getElementById('set-update-check').click();
+        return document.getElementById('set-update-state').dataset.state;})()`);
+      const manualDone = await poll("window.__APP_UPDATE?.state && window.__APP_UPDATE.state !== 'checking'", 20000);
+      const text = await ev("document.getElementById('set-update-state').textContent");
+      check('S52 手动检查:点击先置 checking、随后落定且文案有版本号',
+        manual === 'checking' && manualDone === true && /v\d+\.\d+\.\d+/.test(text || ''), `state=${manual} → ${text}`);
+
+      // 5) 结果口径:hasUpdate 为 true 时「前往下载」可见,false 时隐藏
+      const openVis = await ev(`(()=>{const b=document.getElementById('set-update-open');
+        return {has:!!window.__APP_UPDATE?.last?.hasUpdate, hidden:b.hidden, state:window.__APP_UPDATE?.state};})()`);
+      check('S52 按钮联动:hasUpdate 决定「前往下载」显隐',
+        openVis?.has === true ? openVis.hidden === false : openVis.hidden === true, JSON.stringify(openVis));
+
+      // 6) 下载入口:页面模式不依赖 Electron API(window.open 兜底),URL 必须指向 GitHub Release
+      const link = await ev(`(()=>{const last=window.__APP_UPDATE?.last||{};
+        const viaShell=typeof window.vmpShell?.openExternal==='function';
+        return {url:last.url||'', viaShell};})()`);
+      check('S52 下载链接:指向 GitHub Release 页', /^https:\/\/github\.com\/[^/]+\/[^/]+\/releases/.test(link?.url || ''), link?.url);
+
+      // 7) 失败兜底:坏响应不能让设置页崩(接口不可达时状态转 error 且保留按钮可重试)
+      const guard = await ev(`(async()=>{const u=await import('/js/update.js');
+        const r=await u.fetchUpdateInfo({refresh:false});
+        return {ok:r.ok===true||r.ok===false, hasState:document.getElementById('set-update-state').dataset.state!=null};})()`);
+      check('S52 兜底:接口返回可判定 + 设置页仍可用', guard?.ok === true && guard.hasState === true, JSON.stringify(guard));
+
+      await ev("document.querySelector('.drawer-tab-btn[data-tab=browse]').click()");
+    });
+
+    // S53 歌词抽屉头部钉住(2026-12-06 先生反馈「非最大化时拖进度条后封面和歌名不见了」):
+    // 根因是 scrollIntoView 会把 overflow:hidden 的抽屉当可滚动祖先一起滚走。
+    // 修法是手算 body 的 scrollTop,祖先不动;同时歌词区高度不能再被 40vh padding 撑大。
+    await step('S53', async () => {
+      await openDrawer();
+      await ev(`(()=>{const d=document.getElementById('lyric-drawer');
+        if(!d.classList.contains('open')) document.getElementById('lyric-toggle').click();
+        return true;})()`);
+      await poll("document.getElementById('lyric-drawer').classList.contains('open')", 3000);
+      await sleep(400);
+
+      // 用真实 LyricsView 灌 40 行(带译文),覆盖首行/中间/末行三种滚动位置
+      const seed = await ev(`(async()=>{
+        const m = await import('/js/ui.js');
+        const lv = m.lyricsView;
+        lv.static = false;
+        lv.lines = Array.from({length:40},(_,i)=>({time:i*3, text:'Am I even human '+i, trans:'我还算是有人性吗 '+i}));
+        lv.currentIdx = -1;
+        lv._renderLines();
+        return {rows:document.querySelectorAll('#lyric-body .lyric-line').length};
+      })()`);
+      check('S53 歌词区:40 行真实渲染就绪', seed?.rows === 40, JSON.stringify(seed));
+
+      const geo = await ev(`(()=>{
+        const d=document.getElementById('lyric-drawer'), h=document.querySelector('.lyric-head'), b=document.getElementById('lyric-body');
+        return {drawerH:Math.round(d.getBoundingClientRect().height), headH:Math.round(h.getBoundingClientRect().height),
+          bodyH:Math.round(b.getBoundingClientRect().height)};
+      })()`);
+      check('S53 布局:歌词区高度 = 卡片高 − 头部高(不再被 40vh padding 撑出溢出)',
+        !!geo && Math.abs(geo.bodyH - (geo.drawerH - geo.headH)) <= 1, JSON.stringify(geo));
+
+      // 连续 seek:模拟拖进度条到不同时间点(含回到开头与跳到末行)
+      await ev(`(async()=>{const m=await import('/js/ui.js'); const lv=m.lyricsView;
+        for (const t of [30, 60, 90, 105, 60, 0]) { lv.update(t); await new Promise(r=>setTimeout(r,110)); }
+        return true;})()`);
+      await sleep(300);
+
+      const after = await ev(`(()=>{
+        const d=document.getElementById('lyric-drawer'), h=document.querySelector('.lyric-head');
+        const cover=document.getElementById('lyric-cover'), title=document.getElementById('lyric-title');
+        const dTop=d.getBoundingClientRect().top;
+        return {drawerScrollTop:Math.round(d.scrollTop),
+          headTop:Math.round(h.getBoundingClientRect().top - dTop),
+          coverTop:Math.round(cover.getBoundingClientRect().top - dTop),
+          titleTop:Math.round(title.getBoundingClientRect().top - dTop),
+          headInside:h.getBoundingClientRect().top >= dTop - 1,
+          coverInside:cover.getBoundingClientRect().top >= dTop - 1,
+          bodyScrollTop:Math.round(document.getElementById('lyric-body').scrollTop)};
+      })()`);
+      check('S53 拖进度条后:抽屉自身未被滚走(scrollTop 恒 0)',
+        after?.drawerScrollTop === 0, JSON.stringify({ drawerScrollTop: after?.drawerScrollTop }));
+      check('S53 拖进度条后:封面与歌名仍钉在卡片顶部(头部/封面均在可视区内)',
+        after?.headInside === true && after?.coverInside === true &&
+        after?.headTop === 0 && after?.coverTop > 0 && after?.coverTop < 60,
+        JSON.stringify(after));
+      check('S53 拖进度条后:歌词区自己滚到了新位置(不是整块不动)',
+        (after?.bodyScrollTop || 0) > 0, JSON.stringify({ bodyScrollTop: after?.bodyScrollTop }));
+
+      // 跳到末行:仍不能把头部顶出去
+      await ev(`(async()=>{const m=await import('/js/ui.js'); m.lyricsView.update(999); return true;})()`);
+      await sleep(400);
+      const last = await ev(`(()=>{
+        const d=document.getElementById('lyric-drawer'), h=document.querySelector('.lyric-head'), cover=document.getElementById('lyric-cover');
+        const dTop=d.getBoundingClientRect().top;
+        return {drawerScrollTop:Math.round(d.scrollTop),
+          headInside:h.getBoundingClientRect().top >= dTop - 1,
+          coverInside:cover.getBoundingClientRect().top >= dTop - 1};
+      })()`);
+      check('S53 跳到末行:头部与封面依然钉住',
+        last?.drawerScrollTop === 0 && last?.headInside === true && last?.coverInside === true, JSON.stringify(last));
+
+      // 收尾:恢复真实歌词状态,关掉抽屉(后面的段依赖 lyricsView 的真实数据)
+      await ev(`(async()=>{const m=await import('/js/ui.js');
+        const lv=m.lyricsView;
+        lv.lines=[]; lv.currentIdx=-1; lv.static=false;
+        document.getElementById('lyric-body').innerHTML='';
+        const d=document.getElementById('lyric-drawer');
+        if (d.classList.contains('open')) document.getElementById('lyric-close').click();
+        return true;})()`);
+      await poll("!document.getElementById('lyric-drawer').classList.contains('open')", 3000);
+    });
+
     // S9 控制台/异常审计(始终执行,环境噪声豁免见 isEnvNoise)
     const errs = [...cdp.exceptions, ...cdp.consoleErrors].filter((e) => !isEnvNoise(e));
     check('S9 全程无未捕获异常/控制台报错', errs.length === 0, errs.slice(0, 3).join(' | '));
