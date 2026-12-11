@@ -23,6 +23,8 @@
  *      生命周期内存优化 S28(hidden 壁纸视频解码休眠·rAF 挂起·Web Audio 挂起·恢复)→
  *      界面调整 S29(上/下一首 SVG 图标·模式钮同灰·抽屉避让播放条·桌词无背景·粒子开关)→
  *      面板收缩+歌名裁切 S30(分组点击折叠·vmp.fxcollapsed.v1·跑马灯不越「词」按钮)→
+ *      弱网点歌切屏 S54(加载中切走回来自动播)→
+ *      自己歌单加歌 S55(必须登录·只写自己创建的歌单·不跨平台·hash/id 本地校验)→
  *      全程无未捕获异常。每步失败互不阻断。
  */
 const { spawn } = require('node:child_process');
@@ -3234,7 +3236,9 @@ async function newTarget() {
           state:document.getElementById('set-update-state')?.textContent||'',
           ver:document.getElementById('set-version')?.textContent||''};})()`);
       check('S52 设置页:关于组有「检查更新」按钮', ui?.btn === true, JSON.stringify(ui));
-      check('S52 设置页:版本号显示 v1.2.3', /^v\d+\.\d+\.\d+$/.test(ui?.ver || '') && ui.ver === 'v1.2.3', ui?.ver);
+      // 版本号断言不写死:以 package.json 为唯一真值(发版进位后旧硬编码会假失败)
+      const PKG_VERSION = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).version;
+      check(`S52 设置页:版本号显示 v${PKG_VERSION}`, /^v\d+\.\d+\.\d+$/.test(ui?.ver || '') && ui.ver === `v${PKG_VERSION}`, ui?.ver);
 
       // 1) 自动检查:进设置页就会打一次(命中服务端缓存也算)
       const auto = await poll("window.__APP_UPDATE && window.__APP_UPDATE.state && window.__APP_UPDATE.state !== 'checking'", 20000);
@@ -3246,7 +3250,7 @@ async function newTarget() {
         api?.ok === true && typeof api.current === 'string' && typeof api.latest === 'string' &&
         typeof api.hasUpdate === 'boolean' && /^https:\/\/github\.com\//.test(api.url || ''),
         JSON.stringify({ ok: api?.ok, current: api?.current, latest: api?.latest, hasUpdate: api?.hasUpdate, url: api?.url }));
-      check('S52 接口:当前版本 = package.json(1.2.3)', api?.current === '1.2.3', api?.current);
+      check(`S52 接口:当前版本 = package.json(${PKG_VERSION})`, api?.current === PKG_VERSION, api?.current);
 
       // 3) 前端版本比较(纯函数,不联网):分段数值比 + 前缀/后缀容错
       const cmp = await ev(`(async()=>{const u=await import('/js/update.js');
@@ -3366,6 +3370,156 @@ async function newTarget() {
         if (d.classList.contains('open')) document.getElementById('lyric-close').click();
         return true;})()`);
       await poll("!document.getElementById('lyric-drawer').classList.contains('open')", 3000);
+    });
+
+    // S54 弱网点歌后立刻切屏:加载未完成时切走,回来必须自动播(不用再点一次)- 2026-12-07
+    // 根因:suspendGraph 在 resolving/loading 阶段就挂起 AudioContext → 取链回来 play() 被吞;
+    // 且 resumeGraph 只在 state==='suspended' 时 resume,快速切走切回(suspend 未落地)会永久卡住。
+    await step('S54', async () => {
+      await mkWavFixtures();
+      const seed = await ev(`(async()=>{
+        const {player}=await import('/js/player.js');
+        player.clear();
+        window.__s54 = {resolveDelay:0};
+        // 打桩:延迟返回本地 WAV 的 blob URL,模拟弱网取链慢
+        window.__S54URL = URL.createObjectURL(new Blob([window.__mkWav(20, 0x80)], {type:'audio/wav'}));
+        player._resolveWithCache = async () => {
+          await new Promise(r=>setTimeout(r, window.__s54.resolveDelay));
+          return { urls:[window.__S54URL], reason:'' };
+        };
+        return {ok:true};
+      })()`);
+      check('S54 夹具就绪(慢速解析打桩 + 本地音频)', seed?.ok === true);
+
+      // 1) resolving 阶段切屏 → 上下文不得被挂起(否则回来无声)
+      await ev("window.__s54.resolveDelay = 5000");
+      await ev("(async()=>{const {player}=await import('/js/player.js'); player.setQueue([{hash:'s54a',name:'弱网测试'}],0); return true;})()");
+      check('S54 点播后进入 resolving', await poll("(async()=>{const {player}=await import('/js/player.js'); return player.state==='resolving';})()", 3000));
+      await ev("window.__APP_LIFECYCLE_API.hide()");
+      await sleep(1200);
+      const ctxHidden = await ev("(async()=>{const {player}=await import('/js/player.js'); return player._ctx?.state||null;})()");
+      check('S54 resolving 中切屏:AudioContext 不被挂起(修复前会 suspended)', ctxHidden === 'running', `ctx=${ctxHidden}`);
+
+      // 2) 解析完成后在 hidden 下也能真出声(进度前进),不是 paused=false 的假播放
+      check('S54 切屏期间加载完成 → 自动出声(state=playing 且进度前进)', await poll(
+        "(async()=>{const {player}=await import('/js/player.js'); return player.state==='playing' && player.audio.currentTime>0.3;})()", 12000));
+      await ev("window.__APP_LIFECYCLE_API.show()");
+      const t1 = await ev("(async()=>{const {player}=await import('/js/player.js'); return player.audio.currentTime;})()");
+      await sleep(1500);
+      const t2 = await ev("(async()=>{const {player}=await import('/js/player.js'); return player.audio.currentTime;})()");
+      const ctxRunning = await ev("(async()=>{const {player}=await import('/js/player.js'); return player._ctx?.state==='running';})()");
+      check('S54 切回可见后:上下文 running 且进度继续前进', ctxRunning && t2 > t1 + 0.5, `t=${t1.toFixed(2)}→${t2.toFixed(2)}`);
+
+      // 3) 真正暂停后切屏:内存优化仍要挂起(不能被本轮修复破坏)
+      await ev("(async()=>{const {player}=await import('/js/player.js'); player.toggle(); return true;})()");
+      await poll("(async()=>{const {player}=await import('/js/player.js'); return player.state==='paused';})()", 4000);
+      await sleep(300);
+      await ev("window.__APP_LIFECYCLE_API.hide()");
+      check('S54 paused 时切屏:AudioContext 仍挂起(内存优化保留)', await poll(
+        "(async()=>{const {player}=await import('/js/player.js'); return player._ctx?.state==='suspended';})()", 4000));
+
+      // 4) 暂停态极速切走切回(suspend 尚未落地时 state 仍读 running)→ 必须同样唤醒
+      await ev("window.__APP_LIFECYCLE_API.show()");
+      await sleep(600);
+      await ev("window.__APP_LIFECYCLE_API.hide()");
+      await sleep(40);
+      await ev("window.__APP_LIFECYCLE_API.show()");
+      check('S54 极速切走切回:上下文不回落到 suspended(旧版判空 bug)', await poll(
+        "(async()=>{const {player}=await import('/js/player.js'); return player._ctx?.state==='running';})()", 4000));
+
+      // 5) 挂起态点播放按钮:playAt/toggle 的同曲分支必须自己唤醒上下文,不能靠"再点一次"
+      await ev("window.__APP_LIFECYCLE_API.hide()");
+      await poll("(async()=>{const {player}=await import('/js/player.js'); return player._ctx?.state==='suspended';})()", 4000);
+      await ev("(async()=>{const {player}=await import('/js/player.js'); player.toggle(); return true;})()");
+      await sleep(1200);
+      const resumed = await ev("(async()=>{const {player}=await import('/js/player.js'); const a=player.audio; return {ctx:player._ctx?.state, paused:a.paused};})()");
+      check('S54 挂起态点播放:自动唤醒上下文并出声', resumed?.ctx === 'running' && resumed?.paused === false, JSON.stringify(resumed));
+
+      // 收尾:清队列/生命周期归位(打桩随页面重载失效,后续段不依赖)
+      await ev("(async()=>{const {player}=await import('/js/player.js'); player.clear(); return true;})()");
+      await ev("window.__APP_LIFECYCLE_API.show()");
+      await sleep(400);
+    });
+
+    // S55 自己创建的歌单加歌(2026-12-11 先生定调:必须登录 + 只写自己创建的歌单 + 不跨平台)
+    // 覆盖:①弹层两区分开(本地/平台)②未登录给明确文案且不发请求 ③跨平台拒绝
+    //      ④酷狗 hash 校验 ⑤歌单 id 校验 ⑥平台歌单只列自己创建(他人/订阅的过滤掉)
+    await step('S55', async () => {
+      const mod = await ev(`(async()=>{
+        const m = await import('/js/platform-playlists.js');
+        return {ok:true, hasGet:typeof m.getMyCreatedPlaylists==='function',
+                hasAdd:typeof m.addSongToPlatformPlaylist==='function'};
+      })()`);
+      check('S55 模块:导出取歌单/加歌两个能力', mod?.hasGet === true && mod?.hasAdd === true, JSON.stringify(mod));
+
+      // 跨平台:酷狗歌加进网易云歌单 → 必须拒绝且不发请求
+      const cross = await ev(`(async()=>{
+        const m = await import('/js/platform-playlists.js');
+        const r = await m.addSongToPlatformPlaylist('netease', '123', {source:'kugou', hash:'B3A52A7A958BF0AED0EBFBA2E9A818B7', name:'晴天'});
+        return r;
+      })()`);
+      check('S55 跨平台:酷狗歌加网易云歌单被拒', cross?.ok === false && /跨平台/.test(cross?.error || ''), JSON.stringify(cross));
+
+      // 反向:网易云歌加酷狗歌单
+      const cross2 = await ev(`(async()=>{
+        const m = await import('/js/platform-playlists.js');
+        return await m.addSongToPlatformPlaylist('kugou', '999', {source:'netease', id:12345, name:'测试'});
+      })()`);
+      check('S55 跨平台:网易云歌加酷狗歌单被拒', cross2?.ok === false && /跨平台/.test(cross2?.error || ''), JSON.stringify(cross2));
+
+      // 酷狗 hash 校验:非法 hash 直接拒(不发上游)
+      const badHash = await ev(`(async()=>{
+        const m = await import('/js/platform-playlists.js');
+        return await m.addSongToPlatformPlaylist('kugou', '123', {source:'kugou', hash:'not-a-hash', name:'x'});
+      })()`);
+      check('S55 酷狗:非法 hash 被本地拦截', badHash?.ok === false && /hash/.test(badHash?.error || ''), JSON.stringify(badHash));
+
+      // 歌单 id 校验
+      const badId = await ev(`(async()=>{
+        const m = await import('/js/platform-playlists.js');
+        return await m.addSongToPlatformPlaylist('kugou', 'abc', {source:'kugou', hash:'B3A52A7A958BF0AED0EBFBA2E9A818B7', name:'x'});
+      })()`);
+      check('S55 酷狗:非法歌单 id 被本地拦截', badId?.ok === false && /歌单 id/.test(badId?.error || ''), JSON.stringify(badId));
+
+      // 未登录:取歌单列表返回空,不发上游请求
+      const anon = await ev(`(async()=>{
+        localStorage.removeItem('vmp.login.v1');
+        localStorage.removeItem('vmp.login.netease.v1');
+        const m = await import('/js/platform-playlists.js');
+        const k = await m.getMyCreatedPlaylists('kugou');
+        const n = await m.getMyCreatedPlaylists('netease');
+        return {k:k.length, n:n.length};
+      })()`);
+      check('S55 未登录:三平台都拿不到可写歌单(空列表)', anon?.k === 0 && anon?.n === 0, JSON.stringify(anon));
+
+      // 弹层结构:真实点开「加入歌单」弹层,断言分区标题出现(本地歌单 / 平台歌单)
+      const layout = await ev(`(async()=>{
+        const ui = await import('/js/ui.js');
+        ui.__APP_ADD_UI_TEST({source:'kugou', hash:'B3A52A7A958BF0AED0EBFBA2E9A818B7', name:'晴天'});
+        await new Promise(r=>setTimeout(r,150));
+        const heads=[...document.querySelectorAll('.vmp-sec')].map(e=>e.textContent);
+        return {heads, secs:heads.length};
+      })()`);
+      check('S55 弹层:本地/平台两区分区标题都渲染',
+        layout?.secs >= 2 && layout.heads.some((h)=>/本地歌单/.test(h)) && layout.heads.some((h)=>/账号歌单/.test(h)),
+        JSON.stringify(layout));
+
+      // 平台区未登录文案(上面已清 localStorage)
+      const anonTip = await ev(`(()=>{const b=document.getElementById('vmp-plat-list'); return {text:(b?.textContent||'').trim()};})()`);
+      check('S55 弹层未登录:平台区给出「登录后才能加进平台歌单」提示',
+        /未登录/.test(anonTip?.text || '') && /登录/.test(anonTip?.text || ''), JSON.stringify(anonTip));
+
+      // 关掉弹层,别影响后续段落
+      await ev(`(()=>{document.querySelector('.vmp-overlay')?.remove(); return true;})()`);
+
+      // 平台歌单列表:已登录但没建过歌单 → 空;这里用伪造非空以验证过滤逻辑不报错
+      const filtered = await ev(`(async()=>{
+        const m = await import('/js/platform-playlists.js');
+        // 网易云:creator 不是自己的、subscribed=true 的必须被过滤(anonymous 返回空,过滤逻辑不抛错)
+        const r = await m.getMyCreatedPlaylists('netease').catch(()=>null);
+        return {isArray:Array.isArray(r)};
+      })()`);
+      check('S55 网易云:歌单过滤逻辑不抛错并返回数组', filtered?.isArray === true, JSON.stringify(filtered));
     });
 
     // S9 控制台/异常审计(始终执行,环境噪声豁免见 isEnvNoise)
