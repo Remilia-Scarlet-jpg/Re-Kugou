@@ -26,7 +26,10 @@ function joinArtists(authors, fallback) {
   return joined || fallback || '未知歌手';
 }
 
-/** 统一歌曲结构:{source,hash,name,artists,img,duration};网易云曲目由 netease.js 产出 */
+/** 统一歌曲结构:{source,hash,name,artists,img,duration};
+ *  albumId/mixsongid 仅酷狗需要(加进歌单时 /playlist/tracks/add 要求带全,
+ *  缺了上游可能回参数错误,见 2026-12-11 自己歌单加歌)。
+ *  网易云曲目由 netease.js 产出 */
 function normSong(raw) {
   return {
     source: raw.source || 'kugou',
@@ -35,6 +38,8 @@ function normSong(raw) {
     artists: raw.artists || '未知歌手',
     img: raw.img || '',
     duration: raw.duration,
+    albumId: raw.albumId || '',
+    mixsongid: raw.mixsongid || '',
   };
 }
 
@@ -143,6 +148,8 @@ function mapLyricChannel(p) {
     artists: p.SingerName || '未知歌手',
     img: p.Image || '',
     duration: p.TimeLength || undefined, // 秒
+    albumId: p.AlbumID || p.AlbumId || '',
+    mixsongid: p.MixSongID || '',
   });
 }
 
@@ -157,6 +164,8 @@ function mapSongChannel(p) {
     artists: p.SingerName || '未知歌手',
     img: p.Image || p.AlbumImage || '',
     duration: p.Duration || undefined, // 秒
+    albumId: p.AlbumID || '',
+    mixsongid: p.MixSongID || '',
   });
 }
 

@@ -523,6 +523,9 @@ const NETEASE_ROUTES = new Set([
   'search', 'song/url', 'song/url/v1', 'song/detail', 'lyric', 'search/suggest',
   // 歌单(2026-12):详情取 meta + trackIds;track/all 仅登录态分页取全量
   'playlist/detail', 'playlist/track/all',
+  // 自己创建的歌单加歌(2026-12-11):user/playlist 拿本人歌单,playlist/track/add 写入。
+  // 只对登录账号自己的歌单有效,他人歌单无写权限。
+  'user/playlist', 'playlist/track/add',
   'login/qr/key', 'login/qr/create', 'login/qr/check', 'login/status', 'login/refresh',
   'user/account', 'user/detail', 'vip/info', 'logout',
 ]);
@@ -700,6 +703,9 @@ const QQ_API = process.env.REKG_QQ_API || 'http://127.0.0.1:3004';
 const QQ_COOKIE_FILE = process.env.APPDATA ? path.join(process.env.APPDATA, 'REKG', 'qq-cookie.json') : '';
 const QQ_ROUTES = new Set([
   'search', 'song', 'song/url', 'songlist', 'lyric',
+  // 自己创建的歌单加歌(2026-12-11):songlist/add 写入,user/songlist 拿本人 dirid 列表。
+  // 注意分享导入的歌单拿到的是 disstid,**不是 dirid,不可写**。
+  'songlist/add', 'user/songlist',
   // 登录/账号(由本服务转发到 qq-api 或自行实现)
   'user/detail', 'user/cookie', 'user/refresh',
 ]);

@@ -1505,6 +1505,14 @@ input[type="range"]:disabled { opacity: 0.35; cursor: default; }
   text-overflow: ellipsis;
 }
 .vmp-head-sub { font-size: 12px; color: var(--text-2); font-weight: 400; margin-left: 8px; }
+/* 分区标题(本地歌单 / 平台歌单):靠间距分组,不加边框 */
+.vmp-sec {
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: var(--text-2);
+  margin: 14px 2px 6px;
+}
+.vmp-sec:first-of-type { margin-top: 4px; }
 .vmp-list { display: flex; flex-direction: column; gap: 6px; }
 .vmp-item {
   display: flex;

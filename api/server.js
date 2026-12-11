@@ -143,11 +143,14 @@ async function getModulesDefinitions(modulesPath, specificRoute, doRequire = tru
 // 文件名映射路由:下划线转 /(如 rank_list.js → /rank/list)。
 // HTTP 服务(consturctServer)与编程式入口(main.js)共用本清单;启用新接口时在此追加文件名。
 // 2026-09-12 新增三条(用户页 + 收藏歌单):playlist_add(收藏他人歌单)、user_detail(账号信息)、user_listen(听歌历史排行)。
+// 2026-12-11 新增两条(自己创建的歌单加歌):user_playlist(拉自己账号的歌单列表)、
+// playlist_tracks_add(往自己歌单加歌)。**只对登录账号自己的歌单有效**,他人歌单不可写。
 const ALLOWED_MODULE_FILES = [
   'recommend_songs', 'rank_list', 'rank_audio', 'search',
   'album_songs', 'images', 'search_lyric', 'lyric', 'song_url',
   'login_qr_key', 'login_qr_check', 'user_vip_detail',
   'playlist_add', 'user_detail', 'user_listen',
+  'user_playlist', 'playlist_tracks_add',
 ];
 
 /**
@@ -340,9 +343,13 @@ async function consturctServer(moduleDefs) {
    * 例如: /personal/fm?timestamp=1691256061923
    */
   // 缓存排除(SECURITY_RULES 规则2):登录/用户/歌曲/认证路由的响应可能含 token 等
-  // 敏感信息,且登录态轮询类接口必须直连上游;其余路由保持 2 分钟缓存
+  // 敏感信息,且登录态轮询类接口必须直连上游;其余路由保持 2 分钟缓存。
+  // 2026-12-11 补两条:①非 GET 一律不缓存(写操作如 /playlist/tracks/add 若被缓存,
+  // 2 分钟内重复加歌会直接返回旧响应、根本不发上游)②/playlist/ 前缀排除(歌单写入 +
+  // 自己歌单列表都可能随账号变化)。
   app.use((req, res, next) => {
-    if (/^\/(login|user|song|auth)\//.test(req.path)) return next();
+    if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+    if (/^\/(login|user|song|auth|playlist)\//.test(req.path)) return next();
     cache('2 minutes', (_, res) => res.statusCode === 200)(req, res, next);
   });
 

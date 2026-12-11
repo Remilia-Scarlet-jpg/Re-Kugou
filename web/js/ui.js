@@ -9,6 +9,7 @@ import { player } from './player.js';
 import { LyricsView, findLineIndex } from './lyrics.js';
 import * as localMusic from './local-music.js';
 import { searchAcrossPlatforms, sourceLabel } from './multi-source.js';
+import * as platformPlaylists from './platform-playlists.js';
 import { fixImgUrl, formatTime, escapeHtml, PLACEHOLDER_IMG } from './utils.js';
 import { isTransOn, setTransOn, getKeyStatus, saveKey, clearKey, persistKey } from './translate.js';
 import { initSettingsPane, refreshSettings } from './settings.js';
@@ -549,13 +550,17 @@ function overlayOpen(html) {
   return { ov, menu, close };
 }
 
-/** 把一首歌(本地/在线/网易云/QQ)加入本地歌单:弹层选歌单或新建 */
+/** 把一首歌(本地/在线/网易云/QQ)加入歌单:弹层选歌单或新建
+ *  2026-12-11 起分两区:上半「本地歌单」(浏览器内,离线可播),下半「平台歌单」
+ *  (写进账号,需对应平台登录)。平台区只列**自己创建**的歌单,他人歌单只读。 */
 function showAddToPlaylistUI(song) {
   if (
     !song ||
     (!song.hash && !song.localId && !(song.source === 'netease' && song.id != null) && !(song.source === 'qq' && song.id != null))
   )
     return;
+  const src = song.source || 'kugou';
+  const srcName = sourceLabel(src);
   const lists = localMusic.getPlaylists();
   const rows = lists.length
     ? lists.map((pl) => {
@@ -564,11 +569,14 @@ function showAddToPlaylistUI(song) {
       }).join('')
     : '<div class="vmp-empty">还没有本地歌单</div>';
   const { menu, close } = overlayOpen(
-    `<div class="vmp-head">添加到本地歌单<span class="vmp-head-sub">${escapeHtml(song.name)}</span></div>
+    `<div class="vmp-head">加入歌单<span class="vmp-head-sub">${escapeHtml(song.name)}</span></div>
+     <div class="vmp-sec">本地歌单</div>
      <div class="vmp-list">${rows}</div>
-     <div class="vmp-actions"><button class="vmp-btn" data-act="new">＋ 新建歌单</button><button class="vmp-btn" data-act="cancel">取消</button></div>`
+     <div class="vmp-sec">${escapeHtml(srcName)}账号歌单</div>
+     <div class="vmp-list" id="vmp-plat-list"><div class="vmp-empty">读取中…</div></div>
+     <div class="vmp-actions"><button class="vmp-btn" data-act="new">＋ 新建本地歌单</button><button class="vmp-btn" data-act="cancel">取消</button></div>`
   );
-  menu.querySelectorAll('.vmp-item').forEach((b) => {
+  menu.querySelectorAll('.vmp-item[data-id]').forEach((b) => {
     b.addEventListener('click', () => {
       const name = b.querySelector('.vmp-item-name').textContent;
       if (localMusic.addSongToPlaylist(b.dataset.id, song)) {
@@ -595,6 +603,54 @@ function showAddToPlaylistUI(song) {
         toast(`已创建「${name}」并加入`);
       }
       close();
+    });
+  });
+  fillPlatformPlaylists(menu, song, close);
+}
+
+/** 测试钩子:直接打开「加入歌单」弹层(CDP 断言分区与未登录文案用,不参与业务逻辑) */
+window.__APP_ADD_UI_TEST = (song) => {
+  showAddToPlaylistUI(song);
+  return true;
+};
+
+/** 平台歌单区:仅列自己在对应平台创建的歌单;未登录/为空/跨平台均给明确文案 */
+async function fillPlatformPlaylists(menu, song, close) {
+  const box = menu.querySelector('#vmp-plat-list');
+  if (!box) return;
+  const src = song.source || 'kugou';
+  const srcName = sourceLabel(src);
+  const logged =
+    src === 'netease' ? !!netease.getNeteaseLogin()?.userId
+    : src === 'qq' ? !!(await qq.getQqStatus().catch(() => ({})))?.loggedIn
+    : api.hasLogin();
+  if (!logged) {
+    box.innerHTML = `<div class="vmp-empty">未登录${escapeHtml(srcName)}账号 —— 登录后才能把歌加进平台歌单</div>`;
+    return;
+  }
+  const lists = await platformPlaylists.getMyCreatedPlaylists(src).catch(() => []);
+  if (!lists.length) {
+    box.innerHTML = `<div class="vmp-empty">${escapeHtml(srcName)}账号下还没有你创建的歌单(先在${escapeHtml(srcName)}里建一个)</div>`;
+    return;
+  }
+  box.innerHTML = lists
+    .map(
+      (pl) =>
+        `<button class="vmp-item" data-plat="${escapeHtml(pl.id)}"><span class="vmp-item-name">${escapeHtml(pl.name)}</span><span class="vmp-item-sub">${pl.count ? `${pl.count} 首` : ''}</span></button>`
+    )
+    .join('');
+  box.querySelectorAll('.vmp-item[data-plat]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const name = b.querySelector('.vmp-item-name').textContent;
+      b.disabled = true;
+      const r = await platformPlaylists.addSongToPlatformPlaylist(src, b.dataset.plat, song);
+      if (r.ok) {
+        toast(`已加入「${name}」`);
+        close();
+      } else {
+        toast(r.error || '加入失败', true);
+        b.disabled = false;
+      }
     });
   });
 }
