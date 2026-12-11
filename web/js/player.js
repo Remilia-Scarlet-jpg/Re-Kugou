@@ -137,18 +137,30 @@ class Player {
     return this._analyser;
   }
 
-  /** 内存优化:窗口隐藏且未播放时挂起 Web Audio 释放音频线程。
-   *  播放中绝不挂起——挂起即静音,音乐必须在最小化后继续响。 */
+  /** 内存优化:窗口隐藏且确定不会出声时才挂起 Web Audio 释放音频线程。
+   *  ⚠️ 只在 paused/idle/error 挂起。resolving/loading 也会出声:切屏瞬间还在等取链,
+   *  等取链回来 _tryUrls 会 play(),此时上下文若已挂起,播放被吞 → 「点歌后立刻切屏就不播」
+   *  (paused=false、currentTime 不走、无声音),必须靠用户再点一次 _ensureGraph 才醒。
+   *  播放中同样绝不挂起,音乐必须在最小化后继续响。 */
   suspendGraph() {
-    if (this._ctx && this._ctx.state === 'running' && this.state !== 'playing') {
+    const quiet = this.state === 'paused' || this.state === 'idle' || this.state === 'error';
+    if (this._ctx && this._ctx.state === 'running' && quiet) {
       this._ctx.suspend().catch(() => {});
     }
   }
-  /** 恢复可见时唤醒;resume 被自动播放策略拒绝时静默,下次播放手势栈内另有兜底 */
+  /** 恢复可见时唤醒。ctx.resume() 在 running 下是幂等空操作,故无条件补一次,
+   *  兼防 suspend() 尚未落地时 state 仍读作 running 导致漏唤醒。 */
   resumeGraph() {
-    if (this._ctx && this._ctx.state === 'suspended') {
-      this._ctx.resume().catch(() => {});
-    }
+    if (!this._ctx) return;
+    this._ctx.resume().catch(() => {});
+  }
+  /** 恢复可见时补播:加载/解析阶段切走过的话,play() 可能已被挂起的音频上下文吞掉,
+   *  或已被自动播放策略拒绝 —— 这里补一次播放意图(play() 幂等),免得用户再点一次才播。 */
+  resumePending() {
+    if (this.state !== 'loading' && this.state !== 'resolving') return;
+    if (!this.audio.src) return; // 还在等取链,回到 _tryUrls 自己会 play
+    if (!this.audio.paused) { this.audio.play().catch(() => {}); return; }
+    this.audio.play().catch(() => this._emit('toast', '请点击页面后重试播放'));
   }
 
   // ---------- 队列 ----------
@@ -165,6 +177,7 @@ class Player {
     if (i < 0 || i >= this.queue.length) return;
     if (i === this.index && this.audio.src) {
       // 同曲:恢复播放(可能处于暂停)
+      this._ensureGraph(); // 切屏挂起过上下文时先唤醒,否则 play() 出声但被吞
       this.audio.play().catch(() => {});
       return;
     }
@@ -289,6 +302,7 @@ class Player {
     } else if (this.getCurrent()) {
       // 恢复的队列还没有加载音源 → 走完整播放流程
       if (!this.audio.src) return this._playIndex(this.index);
+      this._ensureGraph(); // 切屏挂起过上下文时先唤醒(同 playAt 的理由)
       this.audio.play().catch(() => this._emit('toast', '请点击页面后重试播放'));
     }
   }

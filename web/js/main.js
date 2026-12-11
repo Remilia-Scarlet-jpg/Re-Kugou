@@ -54,6 +54,8 @@ onVisible(() => {
   winHidden = false;
   applySceneFx();
   player.resumeGraph();
+  // 加载/解析中途切走的补播:挂起吞掉的播放意图在这里补回来,不用用户再点一次
+  player.resumePending();
 });
 subscribe((path) => {
   if (path === 'sceneEnabled') applySceneFx();
