@@ -59,3 +59,7 @@ REKG-*任务报告.md
 
 # ---------- 临时探针脚本(查歌词接口时的产物,沙箱内删不掉,不入库) ----------
 scripts/_probe_*.mjs
+
+# ---------- 图标生成中间产物(源图 / 各尺寸 PNG / 预览表;只入库 build/icon.ico 与 icon.png) ----------
+icon-out/
+build/icon-src/
