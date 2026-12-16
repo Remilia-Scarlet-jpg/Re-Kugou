@@ -9,7 +9,7 @@
  * 桌词小窗:setWindowOpenHandler 拦截 window.open('/desktop-lyrics.html'),
  * 覆写为无边框透明置顶 BrowserWindow;页面内 moveBy 拖动/7s 自关逻辑零改动。
  */
-const { app, BrowserWindow, Menu, dialog, ipcMain, utilityProcess, screen, session, shell } = require('electron');
+const { app, BrowserWindow, Menu, dialog, ipcMain, utilityProcess, screen, session, shell, globalShortcut } = require('electron');
 const http = require('node:http');
 const net = require('node:net');
 const path = require('node:path');
@@ -250,6 +250,8 @@ async function bootstrap() {
   // 内存优化:最小化/还原通知渲染进程(lifecycle.js 据此挂起壁纸视频解码与 3D 渲染)
   mainWindow.on('minimize', () => mainWindow.webContents.send('app:hidden', true));
   mainWindow.on('restore', () => mainWindow.webContents.send('app:hidden', false));
+  // 全局热键:失焦 / 最小化注册,聚焦 / 还原按焦点判定(restore 后可能还没聚焦,统一走 applyGlobalKeys)
+  for (const ev of ['blur', 'minimize', 'focus', 'restore']) mainWindow.on(ev, applyGlobalKeys);
   mainWindow.loadURL(`http://localhost:${WEB_PORT}`);
 }
 
@@ -257,6 +259,52 @@ async function bootstrap() {
 // 锁定时要对「小窗」这个 BrowserWindow 调 setIgnoreMouseEvents,而请求可能来自主窗
 // (锁上后小窗自己收不到点击)→ 必须持有实例引用,不能按 e.sender 反推。
 let lyricsWindow = null;
+
+// ---------- 全局热键(键位设置,2026-12-16) ----------
+// 页面把已勾选「全局」的键位列表发过来;主进程在**主窗失焦/最小化时**才用 globalShortcut 注册,
+// 聚焦时一律 unregisterAll(前台由页面 keydown 处理,输入框守卫仍有效,也不会双触发)。
+// 触发时把动作 id 发回渲染进程——动作表与执行逻辑只在 keybindings.js 一处。
+const GLOBAL_KEY_IDS = new Set([
+  'togglePlay', 'next', 'prev', 'seekForward', 'seekBackward', 'volumeUp', 'volumeDown', 'mute',
+]);
+let globalKeyList = []; // [{id, accelerator}]
+let globalFailed = [];  // 本次注册失败的动作 id(被系统/其它程序占用或 accelerator 非法)
+let globalRegistered = 0;
+
+function sendGlobalStatus() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  try {
+    mainWindow.webContents.send('keys:global-status', {
+      focused: mainWindow.isFocused(),
+      active: globalRegistered > 0,
+      count: globalRegistered,
+      total: globalKeyList.length,
+      failed: [...globalFailed],
+    });
+  } catch { /* 窗口正在销毁 */ }
+}
+
+/** 按当前焦点决定注册/注销;只统计实际注册成功的数量 */
+function applyGlobalKeys() {
+  try { globalShortcut.unregisterAll(); } catch { /* 忽略 */ }
+  globalRegistered = 0;
+  globalFailed = [];
+  if (!mainWindow || mainWindow.isDestroyed() || !globalKeyList.length) return sendGlobalStatus();
+  if (mainWindow.isFocused()) return sendGlobalStatus(); // 前台:交给页面 keydown
+  for (const { id, accelerator } of globalKeyList) {
+    let ok = false;
+    try {
+      ok = globalShortcut.register(accelerator, () => {
+        const w = mainWindow;
+        if (!w || w.isDestroyed() || w.isFocused()) return; // 兜底:聚焦态不双触发
+        try { w.webContents.send('keys:global-fired', id); } catch { /* 忽略 */ }
+      });
+    } catch { ok = false; }
+    if (ok) globalRegistered += 1;
+    else globalFailed.push(id);
+  }
+  sendGlobalStatus();
+}
 
 // ---------- 置顶保活(2026-12-05 先生反馈「点击一下桌词它就沉到桌面」) ----------
 // 现象:桌词小窗本该压在所有应用之上,但点它一下之后就沉到别的窗口下面。
@@ -413,6 +461,30 @@ ipcMain.on('win:toggle-maximize', (e) => {
   if (w) { w.isMaximized() ? w.unmaximize() : w.maximize(); }
 });
 
+// 全局热键键位列表同步(渲染进程 → 主进程):只收白名单动作 id,accelerator 限可打印 ASCII + 长度
+ipcMain.handle('keys:set-global', (_e, list) => {
+  const arr = Array.isArray(list) ? list : [];
+  const seen = new Set();
+  globalKeyList = [];
+  for (const it of arr.slice(0, 32)) {
+    if (!it || typeof it !== 'object') continue;
+    const { id, accelerator } = it;
+    if (typeof id !== 'string' || !GLOBAL_KEY_IDS.has(id) || seen.has(id)) continue;
+    if (typeof accelerator !== 'string' || accelerator.length < 1 || accelerator.length > 64) continue;
+    if (!/^[\x21-\x7E]+$/.test(accelerator)) continue;
+    seen.add(id);
+    globalKeyList.push({ id, accelerator });
+  }
+  applyGlobalKeys();
+  return {
+    focused: !!(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()),
+    active: globalRegistered > 0,
+    count: globalRegistered,
+    total: globalKeyList.length,
+    failed: [...globalFailed],
+  };
+});
+
 // 内存指标(排查/测试用):渲染进程 invoke app:metrics 读取各进程工作集,
 // 用于验证最小化挂起前后的内存变化(生命周期优化的量化依据)
 ipcMain.handle('app:metrics', () =>
@@ -483,6 +555,7 @@ function watchChild(p, name) {
 
 app.on('before-quit', () => {
   quitting = true;
+  try { globalShortcut.unregisterAll(); } catch {}
   try { apiProc?.kill(); } catch {}
   try { serverProc?.kill(); } catch {}
   try { ncmProc?.kill(); } catch {}

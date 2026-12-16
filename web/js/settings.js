@@ -11,10 +11,11 @@ import { fetchUpdateInfo } from './update.js';
 import {
   ACTIONS, getBindings, setBinding, resetBindings, comboLabel,
   beginCapture, onChange, initKeybindings, actionName,
+  getGlobals, setGlobal, toAccelerator, hasModifier,
 } from './keybindings.js';
 
 const TRANS_KEY = 'vmp.lyricTrans.v1';
-const FALLBACK_VERSION = '1.2.5';
+const FALLBACK_VERSION = '1.2.7';
 
 let el = {};
 let toastFn = (msg, warn) => {};
@@ -71,23 +72,58 @@ async function refreshCacheInfo() {
 }
 
 // ---------- 键位设置(只在设置页「键位」组内交互,分发逻辑在 keybindings.js) ----------
-function keyRowHtml(a, bindings) {
+function keyRowHtml(a, bindings, globals, globalSupported) {
   const combo = bindings[a.id];
   const custom = combo !== a.def;
+  const isGlobal = !!globals[a.id];
+  const canGlobal = !!combo && !!toAccelerator(combo);
+  const globalDisabled = !globalSupported || !canGlobal;
+  let gTip;
+  if (!globalSupported) gTip = '全局热键仅安装版可用（网页版无法在后台捕获系统按键）';
+  else if (!combo) gTip = '请先绑定键位，再开启全局热键';
+  else if (!canGlobal) gTip = '该键位不支持设为全局热键';
+  else if (!hasModifier(combo)) gTip = '注意：单键设为全局会拦截其它程序对该键的输入';
+  else gTip = '开启后 REKG 失焦 / 最小化时也能触发（前台仍由页面快捷键处理）';
   return `<div class="set-key-row">
     <div class="set-key-name">${a.name}</div>
     <button class="set-key-btn${custom ? ' custom' : ''}${combo ? '' : ' empty'}" data-action="${a.id}"
       data-combo="${combo}" title="点击后按下新组合键（Esc 取消，Backspace 清除）">${comboLabel(combo)}</button>
+    <label class="set-key-global${isGlobal ? ' on' : ''}${isGlobal && combo && !hasModifier(combo) ? ' warn' : ''}${globalDisabled ? ' disabled' : ''}" title="${gTip}">
+      <input type="checkbox" class="set-key-global-cb" data-action="${a.id}"${isGlobal ? ' checked' : ''}${globalDisabled ? ' disabled' : ''}>
+      <span>全局</span>
+    </label>
   </div>`;
+}
+
+function updateKeyGlobalHint() {
+  if (!el.keyGlobalHint) return;
+  const supported = typeof window.vmpShell?.setGlobalKeys === 'function';
+  if (!supported) {
+    el.keyGlobalHint.textContent = '全局热键仅安装版可用；网页版的全局开关置灰。';
+    return;
+  }
+  const st = window.__APP_KEYS?.globalStatus;
+  if (st && Array.isArray(st.failed) && st.failed.length) {
+    el.keyGlobalHint.textContent = `全局热键注册失败：${st.failed.map((id) => actionName(id)).join('、')}（可能被系统或其它程序占用）`;
+  } else if (st && st.count > 0) {
+    el.keyGlobalHint.textContent = st.focused
+      ? '全局热键已保存：REKG 失焦 / 最小化后生效（前台仍由页面快捷键处理）。'
+      : `已在后台注册 ${st.count} 个全局热键。`;
+  } else {
+    el.keyGlobalHint.textContent = '全局热键仅在本应用失焦 / 最小化时生效；单键设为全局会抢占其它程序的该按键。';
+  }
 }
 
 function renderKeyRows() {
   const list = el.keyList;
   if (!list) return;
   const bindings = getBindings();
-  list.innerHTML = ACTIONS.map((a) => keyRowHtml(a, bindings)).join('');
+  const globals = getGlobals();
+  const globalSupported = typeof window.vmpShell?.setGlobalKeys === 'function';
+  list.innerHTML = ACTIONS.map((a) => keyRowHtml(a, bindings, globals, globalSupported)).join('');
   // 合并而非覆盖:__APP_KEYS 里还有 last(最近命中的动作)与 capturing(录制态)
-  window.__APP_KEYS = { ...(window.__APP_KEYS || {}), bindings };
+  window.__APP_KEYS = { ...(window.__APP_KEYS || {}), bindings, globals, globalSupported };
+  updateKeyGlobalHint();
 }
 
 function confirmKey(result, actionId) {
@@ -107,7 +143,11 @@ function confirmKey(result, actionId) {
     return;
   }
   renderKeyRows();
-  toastFn(`「${actionName(actionId)}」已改为 ${comboLabel(result.combo)}`);
+  if (getGlobals()[actionId] && !hasModifier(result.combo)) {
+    toastFn(`注意：「${comboLabel(result.combo)}」是单键全局热键，会拦截其它程序对该键的输入`, true);
+  } else {
+    toastFn(`「${actionName(actionId)}」已改为 ${comboLabel(result.combo)}`);
+  }
 }
 
 function bindKeyList() {
@@ -122,6 +162,31 @@ function bindKeyList() {
     btn.classList.add('capturing');
     btn.textContent = '按键中…';
     beginCapture(actionId, (result) => confirmKey(result, actionId));
+  });
+  el.keyList?.addEventListener('change', (e) => {
+    const cb = e.target.closest?.('.set-key-global-cb');
+    if (!cb) return;
+    const actionId = cb.dataset.action;
+    const on = !!cb.checked;
+    const r = setGlobal(actionId, on);
+    if (!r.ok) {
+      if (r.reason === 'unbound') toastFn('请先给这个动作绑定键位', true);
+      else if (r.reason === 'unsupported') toastFn('该键位不支持设为全局热键', true);
+      else toastFn('无法设置全局热键', true);
+      renderKeyRows();
+      return;
+    }
+    renderKeyRows();
+    if (on) {
+      const combo = getBindings()[actionId];
+      if (combo && !hasModifier(combo)) {
+        toastFn(`注意：单键「${comboLabel(combo)}」设为全局会拦截其它程序对该键的输入`, true);
+      } else {
+        toastFn(`「${actionName(actionId)}」全局热键已开启（应用失焦后生效）`);
+      }
+    } else {
+      toastFn(`「${actionName(actionId)}」全局热键已关闭`);
+    }
   });
 }
 
@@ -300,8 +365,9 @@ export function initSettingsPane(container, { toast } = {}) {
       </div>
       <div class="settings-group">
         <div class="settings-group-title">键位</div>
-        <div class="settings-hint">点右侧按键后按下新组合键即生效；Esc 取消，Backspace / Delete 清除绑定。输入框内不触发，播放 / 切歌 / 音量以外的界面手势不受影响。</div>
+        <div class="settings-hint">点右侧按键后按下新组合键即生效；Esc 取消，Backspace / Delete 清除绑定。输入框内不触发，播放 / 切歌 / 音量以外的界面手势不受影响。右侧「全局」勾选后，REKG 失焦 / 最小化时也能触发。</div>
         <div class="set-key-list" id="set-key-list"></div>
+        <div class="settings-hint" id="set-key-global-hint"></div>
         <div class="settings-actions">
           <button class="chip" id="set-key-reset">恢复默认键位</button>
         </div>
@@ -334,6 +400,7 @@ export function initSettingsPane(container, { toast } = {}) {
   el.updateOpen = container.querySelector('#set-update-open');
   el.updateState = container.querySelector('#set-update-state');
   el.keyList = container.querySelector('#set-key-list');
+  el.keyGlobalHint = container.querySelector('#set-key-global-hint');
   el.queueLimit = container.querySelector('#set-queue-limit');
   el.queueLimitState = container.querySelector('#set-queue-limit-state');
   container.querySelector('#set-cache-refresh')?.addEventListener('click', refreshCacheInfo);
@@ -357,5 +424,6 @@ export function initSettingsPane(container, { toast } = {}) {
   bindKeyList();
   renderKeyRows();
   onChange(() => renderKeyRows());
+  window.addEventListener('vmp:key-global-status', () => updateKeyGlobalHint());
   refreshCacheInfo();
 }

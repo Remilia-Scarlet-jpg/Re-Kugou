@@ -4,10 +4,15 @@
  * 只覆盖「播放 / 音量 / 切歌」这一组:动作少、误触代价低,也不会跟抽屉、搜索、Esc
  * 这些界面固定手势抢键。组合键按 event.code 记录(与键盘布局无关),修饰键统一顺序
  * Ctrl+Alt+Shift+Meta;空串 = 用户主动清除绑定(不是回退默认)。
+ *
+ * 全局热键(2026-12-16):每个动作可选「全局」——主窗失焦/最小化后由 Electron 主进程
+ * globalShortcut 注册,后台也能触发;回传时走同一张动作表。默认全部关闭。
+ * 浏览器版没有 vmpShell 能力,开关置灰(仅安装版可用)。
  */
 import { player } from './player.js';
 
 const STORE_KEY = 'vmp.keybinds.v1';
+const GLOBAL_FIELD = '_global'; // 存进同一个对象:只记 true 的项,与旧格式(actionId -> 组合串|null)共存
 
 const MOD_PROPS = [
   ['ctrlKey', 'Ctrl'],
@@ -53,6 +58,46 @@ const CODE_LABELS = {
 
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || '');
 
+// ---------- 全局热键:event.code 组合串 → Electron accelerator ----------
+const CODE_ACCEL = {
+  ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right',
+  Space: 'Space', Tab: 'Tab', Enter: 'Return', Backspace: 'Backspace', Delete: 'Delete',
+  Insert: 'Insert', Home: 'Home', End: 'End', PageUp: 'PageUp', PageDown: 'PageDown',
+  Escape: 'Escape', Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']',
+  Backslash: '\\', Semicolon: ';', Quote: "'", Comma: ',', Period: '.', Slash: '/',
+  Backquote: '`', NumpadAdd: 'numadd', NumpadSubtract: 'numsub', NumpadMultiply: 'nummult',
+  NumpadDivide: 'numdiv', NumpadEnter: 'Enter', NumpadDecimal: 'numdec',
+};
+const MOD_ACCEL = { Ctrl: 'Control', Alt: 'Alt', Shift: 'Shift', Meta: isMac ? 'Command' : 'Super' };
+
+/**
+ * 组合串(事件格式,如 Ctrl+ArrowRight)→ Electron accelerator(如 Control+Right)。
+ * 无映射 / 非法修饰键返回 ''(该键位不能设为全局热键)。
+ */
+export function toAccelerator(combo) {
+  if (!combo) return '';
+  const parts = String(combo).split('+');
+  const code = parts.pop();
+  let key;
+  if (CODE_ACCEL[code]) key = CODE_ACCEL[code];
+  else if (/^Key[A-Z]$/.test(code)) key = code.slice(3);
+  else if (/^Digit\d$/.test(code)) key = code.slice(5);
+  else if (/^Numpad\d$/.test(code)) key = 'num' + code.slice(6);
+  else if (/^F\d{1,2}$/.test(code)) key = code;
+  else return '';
+  const mods = [];
+  for (const m of parts) {
+    if (!MOD_ACCEL[m]) return '';
+    mods.push(MOD_ACCEL[m]);
+  }
+  return [...mods, key].join('+');
+}
+
+/** 组合串里有没有修饰键(没有 = 单键,全局会抢占其它程序的该按键) */
+export function hasModifier(combo) {
+  return String(combo || '').includes('+');
+}
+
 // ---------- 读写 / 规范化 ----------
 function readStore() {
   try {
@@ -69,19 +114,26 @@ function writeStore(obj) {
   } catch { /* 存储不可用时静默降级(本次会话内仍生效) */ }
 }
 
-/** 盘上覆盖表 + 默认值 → 完整键位表 */
-function loadBindings() {
+/** 盘上覆盖表 + 默认值 → 完整键位表 + 全局标记(默认全 false) */
+function loadAll() {
   const ov = readStore();
   const out = {};
+  const globals = {};
+  const rawGlobals = ov[GLOBAL_FIELD] && typeof ov[GLOBAL_FIELD] === 'object' && !Array.isArray(ov[GLOBAL_FIELD])
+    ? ov[GLOBAL_FIELD] : {};
   for (const a of ACTIONS) {
     const v = Object.prototype.hasOwnProperty.call(ov, a.id) ? ov[a.id] : a.def;
     out[a.id] = v === null ? '' : (typeof v === 'string' ? v : a.def);
+    // 未绑定键位的动作不能开全局(盘上脏数据也压掉)
+    globals[a.id] = out[a.id] !== '' && rawGlobals[a.id] === true;
   }
-  return out;
+  return { bindings: out, globals };
 }
 
 // 内存真值:keydown 不碰 localStorage;盘只在首次 init 与外部写入后被读
-let current = loadBindings();
+const initial = loadAll();
+let current = initial.bindings;
+let globals = initial.globals;
 let index = null;
 
 /** 当前生效的全部键位:{ actionId: 'Ctrl+ArrowRight' | '' } */
@@ -89,7 +141,12 @@ export function getBindings() {
   return { ...current };
 }
 
-/** 内存真值 → 覆盖表(只落与默认不同的项;清除写 null) */
+/** 当前全局热键开关:{ actionId: boolean } */
+export function getGlobals() {
+  return { ...globals };
+}
+
+/** 内存真值 → 覆盖表(只落与默认不同的项;清除写 null;全局只记 true) */
 function persist() {
   const ov = {};
   for (const a of ACTIONS) {
@@ -97,6 +154,9 @@ function persist() {
     if (v === '') ov[a.id] = null;
     else if (v !== a.def) ov[a.id] = v;
   }
+  const g = {};
+  for (const a of ACTIONS) if (globals[a.id] && current[a.id]) g[a.id] = true;
+  if (Object.keys(g).length) ov[GLOBAL_FIELD] = g;
   writeStore(ov);
 }
 
@@ -138,7 +198,7 @@ export function comboLabel(combo) {
 }
 
 // ---------- 分发 ----------
-function runAction(id) {
+function runAction(id, via = 'local') {
   switch (id) {
     case 'togglePlay': player.toggle(); break;
     case 'next': player.next(); break;
@@ -151,7 +211,7 @@ function runAction(id) {
     default: return false;
   }
   // 测试标记:按键确实命中了动作(播放器没队列时也能断言)
-  window.__APP_KEYS = { ...(window.__APP_KEYS || {}), last: { action: id, at: Date.now() } };
+  window.__APP_KEYS = { ...(window.__APP_KEYS || {}), last: { action: id, at: Date.now(), via } };
   return true;
 }
 
@@ -240,6 +300,8 @@ function syncMarker() {
   window.__APP_KEYS = {
     ...(window.__APP_KEYS || {}),
     bindings: { ...current },
+    globals: { ...globals },
+    globalSupported: typeof window.vmpShell?.setGlobalKeys === 'function',
     capturing: capturing || null,
   };
 }
@@ -247,6 +309,7 @@ function syncMarker() {
 function notify() {
   index = null; // 让匹配表下次重建
   syncMarker();
+  syncGlobalKeys();
   for (const fn of listeners) {
     try { fn(getBindings()); } catch { /* 订阅方异常不影响其它订阅 */ }
   }
@@ -274,6 +337,24 @@ export function setBinding(id, combo) {
     if (clash) return { ok: false, reason: 'conflict', who: clash.name, combo: next };
   }
   current[id] = next;
+  if (!next) globals[id] = false; // 键位清空则全局一起关
+  else if (globals[id] && !toAccelerator(next)) globals[id] = false; // 新键位不支持全局则自动关闭,避免开关虚挂
+  persist();
+  notify();
+  return { ok: true };
+}
+
+/**
+ * 设置某个动作的全局热键开关。
+ * 需要:动作有键位、键位能转成 Electron accelerator。
+ */
+export function setGlobal(id, on) {
+  if (!ACTIONS.some((a) => a.id === id)) return { ok: false, reason: 'unknown' };
+  if (on) {
+    if (!current[id]) return { ok: false, reason: 'unbound' };
+    if (!toAccelerator(current[id])) return { ok: false, reason: 'unsupported' };
+  }
+  globals[id] = !!on;
   persist();
   notify();
   return { ok: true };
@@ -282,8 +363,58 @@ export function setBinding(id, combo) {
 /** 全部恢复默认(删掉整个覆盖表;新版本新增的默认键位也会一并生效) */
 export function resetBindings() {
   try { localStorage.removeItem(STORE_KEY); } catch { /* 忽略 */ }
-  current = loadBindings();
+  const loaded = loadAll();
+  current = loaded.bindings;
+  globals = loaded.globals;
   notify();
+}
+
+// ---------- 全局热键桥(Electron 主进程 / 浏览器版无) ----------
+let bridgeBound = false;
+
+function bindGlobalBridge() {
+  const shell = window.vmpShell || {};
+  if (bridgeBound) return;
+  if (typeof shell.onGlobalKey !== 'function' && typeof shell.setGlobalKeys !== 'function') return;
+  bridgeBound = true;
+  if (typeof shell.onGlobalKey === 'function') {
+    shell.onGlobalKey((id) => {
+      if (capturing) return; // 录制中不执行
+      if (typeof id !== 'string') return;
+      runAction(id, 'global');
+    });
+  }
+  if (typeof shell.onGlobalStatus === 'function') {
+    shell.onGlobalStatus((st) => {
+      window.__APP_KEYS = { ...(window.__APP_KEYS || {}), globalStatus: st };
+      try { window.dispatchEvent(new CustomEvent('vmp:key-global-status', { detail: st })); } catch { /* 忽略 */ }
+    });
+  }
+}
+
+/** 把「已开启全局的键位」同步给主进程(主进程按焦点决定何时注册/注销);返回本次下发的清单 */
+export function syncGlobalKeys() {
+  const shell = window.vmpShell || {};
+  bindGlobalBridge();
+  const list = [];
+  for (const a of ACTIONS) {
+    if (!globals[a.id] || !current[a.id]) continue;
+    const accelerator = toAccelerator(current[a.id]);
+    if (accelerator) list.push({ id: a.id, accelerator });
+  }
+  syncMarker();
+  if (typeof shell.setGlobalKeys === 'function') {
+    try {
+      const p = shell.setGlobalKeys(list);
+      if (p && typeof p.then === 'function') {
+        p.then((r) => {
+          window.__APP_KEYS = { ...(window.__APP_KEYS || {}), globalStatus: r };
+          try { window.dispatchEvent(new CustomEvent('vmp:key-global-status', { detail: r })); } catch { /* 忽略 */ }
+        }).catch(() => {});
+      }
+    } catch { /* 主进程不可用时静默降级(不过全局就没生效) */ }
+  }
+  return list;
 }
 
 // ---------- 初始化 ----------
@@ -295,4 +426,5 @@ export function initKeybindings() {
   inited = true;
   window.addEventListener('keydown', onKeyDown);
   syncMarker();
+  syncGlobalKeys();
 }

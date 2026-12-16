@@ -30,4 +30,8 @@ contextBridge.exposeInMainWorld('vmpShell', {
   cacheChooseDir: () => ipcRenderer.invoke('app:cache-dir-choose'),
   // 检查更新:用系统浏览器打开 Release 页(主进程按主机白名单校验,只放行 github.com)
   openExternal: (url) => ipcRenderer.invoke('app:open-external', url),
+  // 全局热键(键位设置):主进程只在主窗失焦 / 最小化时注册系统级快捷键,触发回传动作 id
+  setGlobalKeys: (list) => ipcRenderer.invoke('keys:set-global', list),
+  onGlobalKey: (cb) => { ipcRenderer.on('keys:global-fired', (_e, id) => cb(id)); },
+  onGlobalStatus: (cb) => { ipcRenderer.on('keys:global-status', (_e, st) => cb(st)); },
 });

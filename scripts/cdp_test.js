@@ -3761,6 +3761,124 @@ async function newTarget() {
       await ev("document.querySelector('.drawer-tab-btn[data-tab=browse]').click()");
     });
 
+    // S59 键位全局热键(2026-12-16):设置页每行动作可勾「全局」,主窗失焦 / 最小化后由
+    // Electron 主进程 globalShortcut 注册、后台触发回传动作。默认全关;单键允许但有警告。
+    // 覆盖:①UI 8 个全局开关、默认全关、网页版置灰 / 安装版可用 ②event.code → accelerator 转换
+    //      ③单键可开、未绑定拒绝 ④持久化 _global + 清空键位自动关 + 新实例读回 + 恢复默认清空
+    //      ⑤模拟 Electron 桥:下发清单 / 后台触发回传 via=global / 失败状态写 marker
+    //      ⑥设置页勾选生效、单键勾选弹警告
+    await step('S59', async () => {
+      await openDrawer();
+      await ev("document.querySelector('.drawer-tab-btn[data-tab=settings]').click()");
+      await sleep(150);
+      const ui = await ev(`(()=>{const l=document.getElementById('set-key-list');
+        const cbs=[...document.querySelectorAll('.set-key-global-cb')];
+        return {rows:l?l.querySelectorAll('.set-key-btn').length:0,
+                globals:cbs.length, disabled:cbs.filter(c=>c.disabled).length,
+                checked:cbs.filter(c=>c.checked).length,
+                support: typeof window.vmpShell?.setGlobalKeys==='function'};})()`);
+      check('S59 设置页:8 个动作各有全局开关', ui?.rows === 8 && ui?.globals === 8, JSON.stringify(ui));
+      check('S59 设置页:默认全局全关', ui?.checked === 0, JSON.stringify(ui?.checked));
+      check('S59 设置页:网页版置灰 / 安装版可用', ui?.disabled === (ui?.support ? 0 : 8), JSON.stringify(ui));
+
+      // 纯函数:event.code 组合 → Electron accelerator
+      const acc = await ev(`(async()=>{const k=await import('/js/keybindings.js');
+        return {a:k.toAccelerator('Ctrl+ArrowRight'), b:k.toAccelerator('Space'), c:k.toAccelerator('KeyM'),
+                d:k.toAccelerator('Shift+Digit1'), e:k.toAccelerator('Meta+ArrowUp'), f:k.toAccelerator('AudioVolumeUp'),
+                mac:/Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || '')};})()`);
+      const wantMeta = acc?.mac ? 'Command+Up' : 'Super+Up';
+      check('S59 accelerator: Ctrl+→ / Space / M / Shift+1 / Meta / 未知键为空',
+        acc?.a === 'Control+Right' && acc?.b === 'Space' && acc?.c === 'M' && acc?.d === 'Shift+1' && acc?.e === wantMeta && acc?.f === '',
+        JSON.stringify(acc));
+
+      // 默认全关、单键允许、未绑定拒绝
+      const api = await ev(`(async()=>{const k=await import('/js/keybindings.js');
+        const defaults=k.getGlobals();
+        const s1=k.setGlobal('mute', true);
+        const g1=k.getGlobals().mute;
+        k.setGlobal('mute', false);
+        k.setBinding('prev','');
+        const s2=k.setGlobal('prev', true);
+        k.setBinding('prev','ArrowLeft');
+        return {defaults:Object.values(defaults).every(v=>v===false), s1, g1, s2};})()`);
+      check('S59 默认全局全关', api?.defaults === true);
+      check('S59 单键 M 允许开启全局', api?.s1?.ok === true && api?.g1 === true, JSON.stringify(api?.s1));
+      check('S59 未绑定键位不能开全局', api?.s2?.ok === false && api?.s2?.reason === 'unbound', JSON.stringify(api?.s2));
+
+      // 开启 next 全局 → 落盘 _global + 清空键位自动关全局 + 新实例读回 + 恢复默认清空
+      const persist = await ev(`(async()=>{const k=await import('/js/keybindings.js');
+        const r=k.setGlobal('next', true);
+        const raw=JSON.parse(localStorage.getItem('vmp.keybinds.v1')||'{}');
+        k.setBinding('next','');
+        const off=k.getGlobals().next;
+        k.setBinding('next','ArrowRight');
+        k.setGlobal('next', true);
+        const fresh=await import('/js/keybindings.js?g=1');
+        const freshG=fresh.getGlobals().next;
+        k.resetBindings();
+        return {r, saved:raw._global?.next, off, freshG, afterReset:k.getGlobals().next};})()`);
+      check('S59 开启全局落盘 _global.next', persist?.r?.ok === true && persist?.saved === true, JSON.stringify(persist));
+      check('S59 清除键位自动关全局', persist?.off === false);
+      check('S59 持久化:新实例读到全局开关', persist?.freshG === true);
+      check('S59 恢复默认:全局开关清空', persist?.afterReset === false);
+
+      // 模拟 Electron 桥(仅浏览器版测试运行时注入;安装版自带真实 vmpShell 不覆盖)
+      if (!ui?.support) {
+        const bridge = await ev(`(async()=>{
+          const sent=[];
+          window.vmpShell = {
+            setGlobalKeys: (list)=>{ sent.push(list); return Promise.resolve({ok:true,focused:true,active:false,count:0,total:list.length,failed:[]}); },
+            onGlobalKey: (cb)=>{ window.__S59_FIRE=cb; },
+            onGlobalStatus: (cb)=>{ window.__S59_STATUS=cb; },
+          };
+          const k=await import('/js/keybindings.js');
+          k.setGlobal('next', true);
+          await new Promise(r=>setTimeout(r,60));
+          const list=sent[sent.length-1];
+          window.__APP_KEYS.last=null;
+          window.__S59_FIRE('next');
+          const last=window.__APP_KEYS.last;
+          window.__S59_STATUS({failed:['next']});
+          const status=window.__APP_KEYS.globalStatus;
+          k.resetBindings();
+          return {list, last, status, hasFire:typeof window.__S59_FIRE==='function'};})()`);
+        check('S59 桥:下发清单只含已开全局键位 + accelerator',
+          bridge?.list?.length === 1 && bridge.list[0].id === 'next' && bridge.list[0].accelerator === 'Right', JSON.stringify(bridge?.list));
+        check('S59 桥:后台触发回调执行动作(via=global)', bridge?.last?.action === 'next' && bridge?.last?.via === 'global', JSON.stringify(bridge?.last));
+        check('S59 桥:注册失败状态写入 marker', bridge?.status?.failed?.[0] === 'next', JSON.stringify(bridge?.status));
+
+        // 设置页 UI 交互:注入模拟桥后重新渲染 → 勾选「全局」;单键勾选弹警告
+        const ui2 = await ev(`(async()=>{
+          window.vmpShell = {
+            setGlobalKeys: (l)=>Promise.resolve({ok:true,focused:true,active:false,count:l.length,total:l.length,failed:[]}),
+            onGlobalKey: ()=>{}, onGlobalStatus: ()=>{},
+          };
+          const k=await import('/js/keybindings.js');
+          document.querySelector('.drawer-tab-btn[data-tab=browse]').click();
+          document.querySelector('.drawer-tab-btn[data-tab=settings]').click();
+          await new Promise(r=>setTimeout(r,180));
+          const cb=document.querySelector('.set-key-global-cb[data-action=next]');
+          const before={enabled:!!cb && !cb.disabled};
+          cb && cb.click();
+          await new Promise(r=>setTimeout(r,150));
+          const on=k.getGlobals().next;
+          const cbMute=document.querySelector('.set-key-global-cb[data-action=mute]');
+          cbMute && cbMute.click();
+          await new Promise(r=>setTimeout(r,150));
+          const warn=[...document.querySelectorAll('.toast')].map(t=>t.textContent).join('|');
+          const muteGlobal=k.getGlobals().mute;
+          k.resetBindings();
+          delete window.vmpShell; delete window.__S59_FIRE; delete window.__S59_STATUS;
+          return {before, on, warn, muteGlobal};})()`);
+        check('S59 设置页:勾选 next 全局生效', ui2?.before?.enabled === true && ui2?.on === true, JSON.stringify(ui2));
+        check('S59 设置页:单键全局勾选弹警告', /单键/.test(ui2?.warn || '') && ui2?.muteGlobal === true, JSON.stringify(ui2?.warn));
+        // 收尾:重新渲染成无桥状态
+        await ev("document.querySelector('.drawer-tab-btn[data-tab=browse]').click(); document.querySelector('.drawer-tab-btn[data-tab=settings]').click(); true");
+        await sleep(120);
+      }
+      await ev("document.querySelector('.drawer-tab-btn[data-tab=browse]').click()");
+    });
+
     // S58 列表内检索(2026-12 先生定调「播放列表做的是检索功能」):
     // 歌单曲目/专辑曲目/推荐/搜索结果页顶部检索框,只过滤当前列表,保留原下标,不改队列、不触发全站搜索
     await step('S58', async () => {

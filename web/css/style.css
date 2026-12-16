@@ -1832,6 +1832,23 @@ input[type="range"]:disabled { opacity: 0.35; cursor: default; }
 .set-key-btn.empty { color: var(--text-2); opacity: 0.62; }
 .set-key-btn.capturing { color: #08120f; background: var(--accent-1); opacity: 1; }
 
+/* 全局热键勾选(2026-12-16):行尾「全局」;单键开启用金色警示,不可用置灰 */
+.set-key-global {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text-2);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.set-key-global input { accent-color: var(--accent-1); width: 13px; height: 13px; margin: 0; }
+.set-key-global.on { color: var(--accent-1); }
+.set-key-global.warn { color: var(--gold); }
+.set-key-global.disabled { opacity: 0.42; cursor: default; }
+
 /* ============ 视觉 DIY 控制台(无边框玻璃,全站 border 铁律) ============ */
 #visual-pane {
   overflow-y: auto;
@@ -2144,4 +2161,3 @@ body.ui-hidden #ui-show-btn:hover { opacity: .95; }
 }
 
 /* ---------- 移动端视口(纯 CSS 媒体查询,不再有平台分支) ---------- */
-
