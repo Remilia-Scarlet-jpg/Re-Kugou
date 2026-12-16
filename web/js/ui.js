@@ -296,7 +296,7 @@ function songRow(song, i, opts = {}) {
   const actions = opts.queue
     ? `<button class="row-add" title="加入本地歌单">＋</button>
        <button class="q-remove" title="从队列移除">✕</button>`
-    : `<button class="row-queue" title="加入播放队列(Shift+点击 = 插入下一首)">${ICON_QUEUE}</button>
+    : `<button class="row-queue" title="设为下一首(Shift+点击 = 追加到队尾)">${ICON_QUEUE}</button>
        <button class="row-add" title="加入本地歌单">＋</button>`;
   return `
     <div class="song-row${opts.queue ? ' queue-row' : ''}" data-i="${i}" data-hash="${escapeHtml(songKey(song))}" title="${escapeHtml(fullTitle)}">
@@ -321,7 +321,7 @@ function songCard(song, i, opts = {}) {
     <div class="card song-card${opts.queue ? ' queue-drag-card' : ''}" data-i="${i}" data-hash="${escapeHtml(songKey(song))}" title="${escapeHtml(fullTitle)}">
       <div class="card-play-hint">
         ${coverImg(song.img, 480)}
-        ${opts.queue ? '' : `<button class="card-queue" title="加入播放队列">${ICON_QUEUE}</button>`}
+        ${opts.queue ? '' : `<button class="card-queue" title="设为下一首(Shift+点击 = 追加到队尾)">${ICON_QUEUE}</button>`}
         ${opts.queue ? `<div class="q-move card-q-move">
           <button class="q-top" title="置顶">${ICON_TO_TOP}</button>
           <button class="q-bottom" title="置底">${ICON_TO_BOTTOM}</button>
@@ -334,17 +334,28 @@ function songCard(song, i, opts = {}) {
     </div>`;
 }
 
-/** 把一首歌加入播放队列(去重);insertNext = 插到当前播放曲之后 */
-function addSongToQueue(song, insertNext = false) {
+/** 把一首歌加入播放队列。默认 = 插到当前播放曲之后(下一首);append=true 才追加队尾。
+ *  ⚠️ 已在队列里的歌不再报「已在队列里」——把原位置搬到目标位置(2026-12 先生定调):
+ *  默认 → 移到当前曲之后的下一首位置;Shift → 移到队尾;当前播放曲本身不动(只在提示里说明)。 */
+function addSongToQueue(song, append = false) {
   if (!song) return;
   const key = songKey(song);
-  if (key && player.getQueue().some((s) => songKey(s) === key)) {
-    toast('这首歌已经在队列里了');
+  const q = player.getQueue();
+  const found = key ? q.findIndex((s) => songKey(s) === key) : -1;
+  if (found >= 0) {
+    if (append) {
+      if (found === q.length - 1) return toast('已经是最后一首了');
+      if (player.moveInQueue(found, 'bottom')) toast(`已把「${song.name}」移到队尾`);
+      return;
+    }
+    if (found === player.index) return toast('这首歌正在播放中');
+    if (found === player.index + 1) return toast('这首歌已经是下一首了');
+    if (player.moveInQueue(found, 'next')) toast(`已把「${song.name}」移到下一首`);
     return;
   }
-  const at = player.addToQueue(song, { next: insertNext });
+  const at = player.addToQueue(song, { next: !append });
   if (at == null) return;
-  toast(insertNext ? '已插入下一首' : `已加入队列 · 共 ${player.getQueue().length} 首`);
+  toast(append ? `已追加到队尾 · 共 ${player.getQueue().length} 首` : '已设为下一首');
 }
 
 /** 绑定一组歌曲条目(行/卡片通用):整块 = 播放;播放钮 = 播放;入队钮 = 入队;＋ = 本地歌单;
@@ -779,39 +790,145 @@ function switchTab(tab) {
   if (tab === 'settings') refreshSettings(); // 每次进设置页刷新缓存占用/译文条数
 }
 
+/** 队列页内检索词(只在播放队列里找,不影响全站搜索、不改队列本身) */
+let queueQuery = '';
+
+/** 列表内检索:按空格分词(AND),小写包含匹配歌名/歌手;返回保留原始下标的行 */
+function filterRowsByQuery(display, query) {
+  const words = String(query || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return display.map((s, i) => ({ s, i }));
+  const out = [];
+  display.forEach((s, i) => {
+    const hay = `${s.name || ''} ${s.artists || ''}`.toLowerCase();
+    if (words.every((w) => hay.includes(w))) out.push({ s, i });
+  });
+  return out;
+}
+
+/** 列表内检索框(歌单曲目/专辑曲目/推荐/搜索结果共用;队列页另有自己的 id) */
+function listSearchHtml(query, placeholder = '在当前列表中检索歌曲 / 歌手') {
+  return `<div class="queue-search">
+    <input id="list-search-input" class="queue-search-input" type="search" placeholder="${placeholder}" autocomplete="off" spellcheck="false" value="${escapeHtml(query)}">
+    <button id="list-search-clear" class="queue-search-clear" title="清空检索"${query ? '' : ' hidden'}>✕</button>
+  </div>`;
+}
+
+/** 按搜索词过滤队列显示列表,保留原始队列下标(点击/移除/置顶置底都要用真实下标) */
+function queueFiltered(display) {
+  return filterRowsByQuery(display, queueQuery);
+}
+
+/**
+ * 挂「列表内检索」:host 里必须有 #list-search-input / #list-search-clear / #list-search-area。
+ * 只过滤当前显示的列表,数据与下标不变(过滤后的行 data-i 仍用原始下标);
+ * queryRef 跨 paint 保存,切换列表/卡片视图时检索词不丢。
+ */
+function bindListSearch(host, display, songs, ctx, opts, queryRef) {
+  const input = host.querySelector('#list-search-input');
+  const clear = host.querySelector('#list-search-clear');
+  const area = host.querySelector('#list-search-area');
+  if (!input || !area) return;
+  const paintArea = () => {
+    const rows = filterRowsByQuery(display, queryRef.value);
+    area.innerHTML = rows.length
+      ? songCollectionHtml(rows.map((r) => r.s), ctx, { ...opts, indexMap: rows.map((r) => r.i) })
+      : emptyBox('当前列表里没有匹配的歌曲');
+    bindCoverFallback(area);
+    const list = area.querySelector('.song-list, .song-cards');
+    if (list) bindSongItems(list, songs, opts);
+    const cur = player.getCurrent();
+    if (cur) markPlayingRows(songKey(cur));
+  };
+  input.addEventListener('input', () => {
+    queryRef.value = input.value;
+    if (clear) clear.hidden = !queryRef.value;
+    paintArea();
+  });
+  clear?.addEventListener('click', () => {
+    queryRef.value = '';
+    input.value = '';
+    if (clear) clear.hidden = true;
+    paintArea();
+    input.focus();
+  });
+  paintArea();
+}
+
 /** 渲染播放队列:当前曲高亮(复用 markPlayingRows),点击任意行切歌;
- *  「队列」上下文同样支持列表/卡片切换;整行 / 整卡都能直接拖拽排序(2026-12 先生要求) */
+ *  「队列」上下文同样支持列表/卡片切换;整行 / 整卡都能直接拖拽排序(2026-12 先生要求);
+ *  队列页顶部搜索框只检索当前播放队列(2026-12 先生要求) */
 async function renderQueue() {
   const q = player.getQueue();
-  const cur = player.getCurrent();
   if (!q.length) {
+    queueQuery = '';
     el.queueView.innerHTML = emptyBox('队列为空 · 去浏览页挑几首歌吧');
     return;
   }
   const display = await resolveLocalImgs(q); // 仅渲染用副本,不污染队列持久化数据
+  if (player.getQueue() !== q) return renderQueue(); // await 期间队列被换过:重来
   const paint = () => {
     // 切视图复用同一份渲染数据,但队列可能在这期间被增删过(display 是旧快照):
     // 一旦发现队列换了,直接整段重来,避免画出过期的行
     if (player.getQueue() !== q || player.getQueue().length !== display.length) return renderQueue();
-    const liveCur = player.getCurrent();
+    const hadFocus = document.activeElement?.id === 'queue-search-input';
     el.queueView.innerHTML =
-      `<div class="view-title">🗂 播放队列${viewToggleHtml('queue')}<span class="sub">共 ${display.length} 首 · 按住任意一首拖动排序 · 点击播放</span></div>` +
-      songCollectionHtml(display, 'queue', { queue: true });
-    bindCoverFallback(el.queueView);
-    bindSongItems(el.queueView.querySelector('.song-list, .song-cards'), q, {
-      onPlay: (i) => player.playAt(i),
+      `<div class="view-title">🗂 播放队列${viewToggleHtml('queue')}<span class="sub" id="queue-sub"></span></div>` +
+      `<div class="queue-search">
+         <input id="queue-search-input" class="queue-search-input" type="search" placeholder="在播放队列中搜索歌曲 / 歌手" autocomplete="off" spellcheck="false" value="${escapeHtml(queueQuery)}">
+         <button id="queue-search-clear" class="queue-search-clear" title="清空搜索"${queueQuery ? '' : ' hidden'}>✕</button>
+       </div>` +
+      `<div id="queue-list"></div>`;
+    const listBox = el.queueView.querySelector('#queue-list');
+    const sub = el.queueView.querySelector('#queue-sub');
+    const input = el.queueView.querySelector('#queue-search-input');
+    const clearBtn = el.queueView.querySelector('#queue-search-clear');
+
+    const paintList = () => {
+      const rows = queueFiltered(display);
+      listBox.innerHTML = rows.length
+        ? songCollectionHtml(rows.map((r) => r.s), 'queue', { queue: true, indexMap: rows.map((r) => r.i) })
+        : emptyBox('队列里没有匹配的歌曲');
+      sub.textContent = queueQuery.trim()
+        ? `匹配 ${rows.length} / 共 ${display.length} 首 · 只在播放队列中检索`
+        : `共 ${display.length} 首 · 按住任意一首拖动排序 · 点击播放`;
+      bindCoverFallback(listBox);
+      const listEl = listBox.querySelector('.song-list, .song-cards');
+      if (!listEl) return;
+      bindSongItems(listEl, q, { onPlay: (i) => player.playAt(i) });
+      // 搜索过滤时禁用拖拽:可见子集重排会打乱未显示的队列项(清空搜索即可恢复拖动)
+      if (!queueQuery.trim()) bindQueueDrag(listEl);
+      const cur = player.getCurrent();
+      if (cur) markPlayingRows(songKey(cur));
+    };
+
+    input.addEventListener('input', () => {
+      queueQuery = input.value;
+      clearBtn.hidden = !queueQuery;
+      paintList();
+    });
+    clearBtn.addEventListener('click', () => {
+      queueQuery = '';
+      input.value = '';
+      clearBtn.hidden = true;
+      paintList();
+      input.focus();
     });
     bindViewToggle(el.queueView, paint);
-    bindQueueDrag(el.queueView.querySelector('.song-list, .song-cards'));
-    if (liveCur) markPlayingRows(songKey(liveCur));
+    paintList();
+    if (hadFocus) input.focus();
   };
   paint();
 }
 
-/** 歌曲集合:按当前模式输出列表行或卡片网格(ctx 决定偏好),行/卡片模板同源 */
+/** 歌曲集合:按当前模式输出列表行或卡片网格(ctx 决定偏好),行/卡片模板同源。
+ *  opts.indexMap:过滤显示时,显示行 → 原始队列下标(缺省按顺序 0..n-1) */
 function songCollectionHtml(songs, ctx, opts = {}) {
   const mode = getViewMode(ctx);
-  const items = songs.map((s, i) => (mode === 'card' ? songCard(s, i, opts) : songRow(s, i, opts)));
+  const idxMap = Array.isArray(opts.indexMap) ? opts.indexMap : null;
+  const items = songs.map((s, i) => {
+    const k = idxMap ? idxMap[i] : i;
+    return mode === 'card' ? songCard(s, k, opts) : songRow(s, k, opts);
+  });
   return mode === 'card'
     ? `<div class="song-cards">${items.join('')}</div>`
     : `<div class="song-list">${items.join('')}</div>`;
@@ -874,13 +991,15 @@ async function renderRecommend() {
   try {
     const songs = cache.recommend || (cache.recommend = await api.getRecommendSongs());
     if (!songs.length) return (el.main.innerHTML = emptyBox('推荐列表暂时为空'));
+    const queryRef = { value: '' };
     const paint = () => {
       el.main.innerHTML = '<div class="view-title">✨ 每日推荐' + viewToggleHtml('recommend') +
         '<span class="sub">猜你喜欢 · 点卡片即播 · 悬停加号可加入队列</span></div>' +
-        songCollectionHtml(songs, 'recommend');
+        listSearchHtml(queryRef.value) +
+        `<div id="list-search-area"></div>`;
       bindCoverFallback(el.main);
-      bindSongItems(el.main, songs);
       bindViewToggle(el.main, paint);
+      bindListSearch(el.main, songs, songs, 'recommend', {}, queryRef);
     };
     paint();
   } catch {
@@ -932,17 +1051,17 @@ async function renderRankSongs(rank) {
 async function renderSongListView(songs, title, opts = {}) {
   const { coverUrl = '', sub = `共 ${songs.length} 首`, backLabel = '‹ 返回榜单', onBack = renderRankList } = opts;
   const display = await resolveLocalImgs(songs); // 仅渲染用副本,绑定仍用原始 songs
+  const queryRef = { value: '' }; // 列表内检索词(切卡片/列表视图保留)
   const paint = () => {
     const withCover = display.map((s) => (coverUrl && !s.img ? { ...s, img: coverUrl } : s));
     el.main.innerHTML =
       `<div class="view-title"><button class="back-btn">${escapeHtml(backLabel)}</button> ${escapeHtml(title)}${viewToggleHtml('songs')}<span class="sub">${escapeHtml(sub)}</span></div>` +
-      songCollectionHtml(withCover, 'songs');
+      listSearchHtml(queryRef.value) +
+      `<div id="list-search-area"></div>`;
     bindCoverFallback(el.main);
     el.main.querySelector('.back-btn').addEventListener('click', onBack);
-    bindSongItems(el.main.querySelector('.song-list, .song-cards'), songs);
     bindViewToggle(el.main, paint);
-    const cur = player.getCurrent();
-    if (cur) markPlayingRows(songKey(cur));
+    bindListSearch(el.main, withCover, songs, 'songs', {}, queryRef);
   };
   paint();
 }
@@ -975,12 +1094,14 @@ async function renderSongSearch(keyword) {
             : `已合并 ${[sourceLabel(r.primary), ...others].join(' / ')} 的搜索结果`
         }</div>`
       : '';
+    const queryRef = { value: '' };
     const paint = () => {
       el.main.innerHTML = `<div class="view-title">${title}${viewToggleHtml('search')}</div>${srcHint}` +
-        songCollectionHtml(songs, 'search');
+        listSearchHtml(queryRef.value) +
+        `<div id="list-search-area"></div>`;
       bindCoverFallback(el.main);
-      bindSongItems(el.main, songs);
       bindViewToggle(el.main, paint);
+      bindListSearch(el.main, songs, songs, 'search', {}, queryRef);
     };
     paint();
   } catch {
@@ -1032,17 +1153,17 @@ async function renderAlbumSongs(album) {
   try {
     const songs = await api.getAlbumSongs(album.albumid);
     if (!songs.length) return (el.main.innerHTML = `<div class="view-title"><button class="back-btn">‹ 返回专辑搜索</button> ${escapeHtml(album.albumname)}</div>` + emptyBox('该专辑暂时没有歌曲'));
+    const queryRef = { value: '' };
     const paint = () => {
       const display = songs.map((s) => (album.img && !s.img ? { ...s, img: album.img } : s));
       el.main.innerHTML =
         `<div class="view-title"><button class="back-btn">‹ 返回专辑搜索</button> ${escapeHtml(album.albumname)}${viewToggleHtml('songs')}<span class="sub">${escapeHtml(album.singer)} · 共 ${songs.length} 首</span></div>` +
-        songCollectionHtml(display, 'songs');
+        listSearchHtml(queryRef.value) +
+        `<div id="list-search-area"></div>`;
       el.main.querySelector('.back-btn').addEventListener('click', () => renderAlbumSearch(pendingSearch));
       bindCoverFallback(el.main);
-      bindSongItems(el.main.querySelector('.song-list, .song-cards'), songs);
       bindViewToggle(el.main, paint);
-      const cur = player.getCurrent();
-      if (cur) markPlayingRows(songKey(cur));
+      bindListSearch(el.main, display, songs, 'songs', {}, queryRef);
     };
     paint();
   } catch {

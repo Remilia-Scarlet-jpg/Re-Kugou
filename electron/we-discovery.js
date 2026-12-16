@@ -213,6 +213,22 @@ async function resolveVideoMain(dir, declared) {
   return names.length === 1 ? names[0] : null;
 }
 
+/** 网页主文件:声明值存在就用它,否则试 index.html / index.htm,再否则目录里唯一的 .html/.htm */
+async function resolveWebMain(dir, declared) {
+  for (const candidate of [declared, 'index.html', 'index.htm']) {
+    if (!candidate) continue;
+    const abs = resolveInside(dir, candidate);
+    if (abs && (await isFile(abs))) return candidate;
+  }
+  let names;
+  try {
+    names = (await fsp.readdir(dir)).filter((n) => /\.html?$/i.test(n));
+  } catch {
+    return null;
+  }
+  return names.length === 1 ? names[0] : null;
+}
+
 const IMAGE_EXT_RE = /\.(jpe?g|png|webp|gif|bmp|avif)$/i;
 
 async function readProject(dir) {
@@ -229,9 +245,10 @@ async function readProject(dir) {
   const declaredFile = typeof raw.file === 'string' && raw.file ? raw.file : '';
   const type = declared || inferType(declaredFile);
   const title = typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : path.basename(dir);
-  // 场景 = .pkg/.json 主文件;视频 = 视频主文件(2026-12 起视频壁纸同柜展出)
+  // 场景 = .pkg/.json 主文件;视频 = 视频主文件;网页 = index.html(2026-12 起三类同柜展出)
   const file = type === 'scene' ? await resolveSceneMain(dir, declaredFile)
     : type === 'video' ? await resolveVideoMain(dir, declaredFile)
+    : type === 'web' ? await resolveWebMain(dir, declaredFile)
     : (declaredFile || null);
   if (!file) return null; // 没有可渲染主文件的条目(缺 project.json 指向)一律丢弃
   const fileAbs = resolveInside(dir, file);

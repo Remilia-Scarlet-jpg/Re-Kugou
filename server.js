@@ -15,6 +15,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const weDiscovery = require('./electron/we-discovery.js');
+const weWeb = require('./electron/we-web.js');
 
 const PORT = Number(process.env.PORT || process.argv[2] || 3001);
 const WEB_DIR = path.join(__dirname, 'web');
@@ -1208,7 +1209,7 @@ const WE_MIME = {
 const statP = (p) => new Promise((resolve) => fs.stat(p, (err, st) => resolve(err ? null : st)));
 
 /** 文件响应:Range(206)/ 全量(200)/ HEAD / 416 —— 不给 Range 的 336MB 包会整包重拉 */
-function sendFileRange(req, res, filePath) {
+function sendFileRange(req, res, filePath, extraHeaders = {}) {
   fs.stat(filePath, (err, st) => {
     if (err || !st.isFile()) return sendJson(res, 404, { ok: false, error: 'not found' });
     const total = st.size;
@@ -1219,6 +1220,7 @@ function sendFileRange(req, res, filePath) {
       'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff',
       'Referrer-Policy': 'strict-origin-when-cross-origin',
+      ...extraHeaders,
     };
     const m = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || '').trim());
     const hasRange = !!(m && (m[1] || m[2]));
@@ -1259,6 +1261,7 @@ async function weInventory(res, force) {
     total: items.length,
     sceneCount: items.filter((i) => i.type === 'scene').length,
     videoCount: items.filter((i) => i.type === 'video').length,
+    webCount: items.filter((i) => i.type === 'web').length,
     items,
   };
   weScanCache.t = Date.now();
@@ -1276,7 +1279,8 @@ async function weFiles(req, res, url) {
   }
   const slash = rest.indexOf('/');
   if (slash < 0) return sendJson(res, 400, { ok: false, error: 'bad path' });
-  const dir = weDiscovery.pathFromToken(rest.slice(0, slash));
+  const token = rest.slice(0, slash);
+  const dir = weDiscovery.pathFromToken(token);
   const rel = rest.slice(slash + 1);
   if (!dir || !rel) return sendJson(res, 400, { ok: false, error: 'bad token' });
   const info = await weDiscovery.getDiscovery();
@@ -1289,7 +1293,92 @@ async function weFiles(req, res, url) {
   if (!abs.toLowerCase().startsWith(dirPrefix) || !weDiscovery.isAllowedPath(abs, roots)) {
     return sendJson(res, 403, { ok: false, error: 'forbidden' });
   }
-  sendFileRange(req, res, abs);
+  // 网页壁纸:HTML 响应要注入 WE API shim / 站点根 / 属性 seed / 焦点围栏 / Web Storage 桥,
+  // 且沙箱 iframe(不透明源)里的 fetch/XHR 走 CORS —— 所有响应都带 ACAO *。
+  const ext = path.extname(abs).toLowerCase();
+  if ((ext === '.html' || ext === '.htm') && (req.method === 'GET' || req.method === 'HEAD')) {
+    let st;
+    try { st = await fs.promises.stat(abs); } catch { st = null; }
+    if (!st || !st.isFile()) return sendJson(res, 404, { ok: false, error: 'not found' });
+    let raw;
+    try { raw = await fs.promises.readFile(abs, 'utf8'); } catch { return sendJson(res, 500, { ok: false, error: 'read failed' }); }
+    const html = weWeb.injectEntryHtml(raw, { token, htmlPath: abs });
+    const headers = {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'Access-Control-Allow-Origin': '*',
+      'Content-Length': Buffer.byteLength(html),
+    };
+    // 顶层文档导航:不可信壁纸 HTML 与宿主同源,直接打开会拿到完整同源权限 → 降级成不透明源沙箱文档。
+    // iframe 里的壁纸本来就跑在 sandbox="allow-scripts" 中,不加这层。
+    if (String(req.headers['sec-fetch-dest'] || '') === 'document') {
+      headers['Content-Security-Policy'] = "sandbox allow-scripts; frame-ancestors 'none'";
+    }
+    res.writeHead(200, headers);
+    return res.end(req.method === 'HEAD' ? undefined : html);
+  }
+  sendFileRange(req, res, abs, { 'Access-Control-Allow-Origin': '*' });
+}
+
+/** 网页壁纸 Web Storage 的落盘入口:POST /api/we/files/<token>/__we-storage(对齐插件) */
+const WEB_STORAGE_WRITES_PER_SEC = 20;
+const webStorageWriteBudget = new Map();
+function allowWebStorageWrite(token) {
+  const now = Date.now();
+  if (webStorageWriteBudget.size > 256) {
+    for (const [key, rec] of webStorageWriteBudget) {
+      if (now - rec.at > 60_000) webStorageWriteBudget.delete(key);
+    }
+  }
+  const rec = webStorageWriteBudget.get(token);
+  if (!rec || now - rec.at >= 1000) {
+    webStorageWriteBudget.set(token, { at: now, n: 1 });
+    return true;
+  }
+  rec.n += 1;
+  return rec.n <= WEB_STORAGE_WRITES_PER_SEC;
+}
+async function weWebStorageWrite(req, res, url) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'no-store');
+  let rest;
+  try {
+    rest = decodeURIComponent(url.pathname.slice('/api/we/files/'.length));
+  } catch {
+    return sendJson(res, 400, { ok: false, error: 'bad path' });
+  }
+  const slash = rest.indexOf('/');
+  if (slash < 0) return sendJson(res, 400, { ok: false, error: 'bad path' });
+  const token = rest.slice(0, slash);
+  const rel = rest.slice(slash + 1);
+  if (rel !== weWeb.WEB_STORAGE_SUBPATH) return sendJson(res, 405, { ok: false, error: 'method not allowed' });
+  const dir = weDiscovery.pathFromToken(token);
+  if (!dir) return sendJson(res, 400, { ok: false, error: 'bad token' });
+  const info = await weDiscovery.getDiscovery();
+  if (!weDiscovery.isAllowedPath(dir, weDiscovery.allowedRoots(info))) {
+    return sendJson(res, 403, { ok: false, error: 'forbidden' });
+  }
+  const dirStat = await statP(dir);
+  if (!dirStat || !dirStat.isDirectory()) return sendJson(res, 404, { ok: false, error: 'not found' });
+  if (!allowWebStorageWrite(token)) {
+    res.setHeader('Retry-After', '1');
+    return sendJson(res, 429, { ok: false, error: 'too many writes' });
+  }
+  const body = await readJsonBody(req, weWeb.WEB_STORAGE_BODY_MAX_BYTES);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return sendJson(res, 400, { ok: false, error: 'invalid JSON body' });
+  }
+  const clean = weWeb.sanitizeWebStorage(body.storage);
+  if (!clean.ok) return sendJson(res, 400, { ok: false, error: clean.error });
+  try {
+    weWeb.writeWebStorage(token, clean.data);
+  } catch {
+    return sendJson(res, 500, { ok: false, error: 'write failed' });
+  }
+  sendJson(res, 200, { ok: true, keys: Object.keys(clean.data).length });
 }
 
 /** /api/we/preview/<token>:工坊预览图(清单里 previewToken 就是磁盘绝对路径) */
@@ -1419,6 +1508,22 @@ const server = http.createServer((req, res) => {
       return sendJson(res, 200, { ok: true });
     }
     return sendJson(res, 404, { ok: false, error: '未知的 QQ 登录接口' });
+  }
+
+  // Wallpaper Engine 网页壁纸:文件路由的 CORS 预检(不透明源 iframe 里的 fetch/XHR)+ Web Storage 写入口。
+  // ⚠️ 必须放在「只允许 GET/HEAD」的守卫之前,POST __we-storage 才不会先被 405 挡掉。
+  if (url.pathname.startsWith('/api/we/files/')) {
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS, POST',
+        'Access-Control-Allow-Headers': 'range, content-type',
+        'Access-Control-Max-Age': '600',
+        'Cache-Control': 'no-store',
+      });
+      return res.end();
+    }
+    if (req.method === 'POST') return weWebStorageWrite(req, res, url);
   }
 
   if (req.method !== 'GET' && req.method !== 'HEAD') {

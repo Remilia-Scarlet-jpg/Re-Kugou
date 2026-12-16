@@ -10,7 +10,7 @@ export const CONFIG = Object.assign(
     IMG_SIZE_CARD: 480,                // 卡片封面尺寸
     IMG_SIZE_ROW: 240,                 // 列表行封面尺寸
     QUEUE_STORAGE_KEY: 'vmp.queue.v1', // 队列持久化键
-    MAX_QUEUE_ITEMS: 500,
+    MAX_QUEUE_ITEMS: 5000, // 队列上限默认值(2026-12 先生定调 5000;设置页可改,vmp.queuelimit.v1)
     QUEUE_MAX_AGE_MS: 7 * 24 * 3600 * 1000, // 持久化队列 7 天过期
   },
   window.__APP_CONFIG__ || {}

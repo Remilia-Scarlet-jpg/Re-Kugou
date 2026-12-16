@@ -1,7 +1,8 @@
 /**
- * 队列持久化(localStorage):防抖保存 + 加载校验(上限 500 条、7 天过期、静默失败)。
+ * 队列持久化(localStorage):防抖保存 + 加载校验(上限随设置页可调、7 天过期、静默失败)。
  */
 import { CONFIG } from './config.js';
+import { getQueueLimit } from './queue-limit.js';
 import { debounce } from './utils.js';
 
 let pending = { items: [], index: -1 };
@@ -18,7 +19,7 @@ const flush = debounce(() => {
 }, 500);
 
 export function saveQueue(items, index) {
-  pending = { items: items.slice(0, CONFIG.MAX_QUEUE_ITEMS), index };
+  pending = { items: items.slice(0, getQueueLimit()), index };
   flush();
 }
 

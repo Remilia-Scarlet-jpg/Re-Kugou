@@ -12,6 +12,7 @@ import { getFx, subscribe } from './fx.js';
 import { initWallpaper } from './wallpaper.js';
 import { initDesktopLyrics } from './desktop-lyrics.js';
 import { initLifecycle, onHidden, onVisible } from './lifecycle.js';
+import { initKeybindings } from './keybindings.js';
 
 // ---------- 音乐壁纸可视化:3D(WebGL)优先,失败回退 2D 星野 ----------
 const canvas = document.getElementById('starfield');
@@ -71,33 +72,9 @@ player.on('songchange', ({ index }) => {
 // ---------- 队列持久化 ----------
 player.on('queuechange', () => saveQueue(player.queue, player.index));
 
-// ---------- 快捷键(输入框内不生效) ----------
-window.addEventListener('keydown', (e) => {
-  // target 可能是 document(无 matches 方法),用可选调用兜底,避免全局 keydown 抛 TypeError
-  if (e.target?.matches?.('input, textarea')) return;
-  switch (e.key) {
-    case ' ':
-      e.preventDefault();
-      player.toggle();
-      break;
-    case 'ArrowRight':
-      if (e.ctrlKey) player.seek(player.getPosition() + 5);
-      else player.next();
-      break;
-    case 'ArrowLeft':
-      if (e.ctrlKey) player.seek(player.getPosition() - 5);
-      else player.prev();
-      break;
-    case 'ArrowUp':
-      e.preventDefault();
-      player.setVolume(player.volume + 0.05);
-      break;
-    case 'ArrowDown':
-      e.preventDefault();
-      player.setVolume(player.volume - 0.05);
-      break;
-  }
-});
+// ---------- 快捷键(播放/音量/切歌;键位可在设置页自定义,输入框内不生效) ----------
+// 键位表与分发逻辑都在 keybindings.js:默认空格/方向键/M,组合键支持 Ctrl/Alt/Shift/Meta。
+initKeybindings();
 
 // ---------- 启动 ----------
 // 生命周期状态机必须在各子系统订阅注册之后初始化(页面以 hidden 态加载时立即触发挂起)

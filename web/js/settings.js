@@ -6,10 +6,15 @@
  * 并提示「网页版缓存由浏览器管理」。
  */
 import { player } from './player.js';
+import { getQueueLimit, setQueueLimit, QUEUE_LIMIT_MIN, QUEUE_LIMIT_MAX, QUEUE_LIMIT_DEFAULT } from './queue-limit.js';
 import { fetchUpdateInfo } from './update.js';
+import {
+  ACTIONS, getBindings, setBinding, resetBindings, comboLabel,
+  beginCapture, onChange, initKeybindings, actionName,
+} from './keybindings.js';
 
 const TRANS_KEY = 'vmp.lyricTrans.v1';
-const FALLBACK_VERSION = '1.2.3';
+const FALLBACK_VERSION = '1.2.5';
 
 let el = {};
 let toastFn = (msg, warn) => {};
@@ -65,11 +70,67 @@ async function refreshCacheInfo() {
   }
 }
 
+// ---------- 键位设置(只在设置页「键位」组内交互,分发逻辑在 keybindings.js) ----------
+function keyRowHtml(a, bindings) {
+  const combo = bindings[a.id];
+  const custom = combo !== a.def;
+  return `<div class="set-key-row">
+    <div class="set-key-name">${a.name}</div>
+    <button class="set-key-btn${custom ? ' custom' : ''}${combo ? '' : ' empty'}" data-action="${a.id}"
+      data-combo="${combo}" title="点击后按下新组合键（Esc 取消，Backspace 清除）">${comboLabel(combo)}</button>
+  </div>`;
+}
+
+function renderKeyRows() {
+  const list = el.keyList;
+  if (!list) return;
+  const bindings = getBindings();
+  list.innerHTML = ACTIONS.map((a) => keyRowHtml(a, bindings)).join('');
+  // 合并而非覆盖:__APP_KEYS 里还有 last(最近命中的动作)与 capturing(录制态)
+  window.__APP_KEYS = { ...(window.__APP_KEYS || {}), bindings };
+}
+
+function confirmKey(result, actionId) {
+  if (!result || result.canceled) return renderKeyRows();
+  const btn = el.keyList?.querySelector(`.set-key-btn[data-action="${CSS.escape(actionId)}"]`);
+  if (result.cleared) {
+    setBinding(actionId, '');
+    return renderKeyRows();
+  }
+  const r = setBinding(actionId, result.combo);
+  if (!r.ok) {
+    if (r.reason === 'conflict') toastFn(`「${comboLabel(r.combo)}」已用于「${r.who}」，先改掉那个再绑`, true);
+    else if (r.reason === 'reserved') toastFn(`「${comboLabel(r.combo)}」是界面/系统保留键，换一个`, true);
+    else toastFn('这个键位不能绑定', true);
+    if (btn) btn.classList.remove('capturing');
+    renderKeyRows();
+    return;
+  }
+  renderKeyRows();
+  toastFn(`「${actionName(actionId)}」已改为 ${comboLabel(result.combo)}`);
+}
+
+function bindKeyList() {
+  el.keyList?.addEventListener('click', (e) => {
+    const btn = e.target.closest?.('.set-key-btn');
+    if (!btn) return;
+    const actionId = btn.dataset.action;
+    el.keyList.querySelectorAll('.set-key-btn').forEach((b) => {
+      if (b !== btn) b.classList.remove('capturing');
+      if (b !== btn) b.textContent = comboLabel(b.dataset.combo);
+    });
+    btn.classList.add('capturing');
+    btn.textContent = '按键中…';
+    beginCapture(actionId, (result) => confirmKey(result, actionId));
+  });
+}
+
 /** 导出:切到设置页时刷新一次(缓存大小/译文条数会变,更新检查走 10 分钟缓存) */
 export function refreshSettings() {
   if (!el.root) return;
   refreshCacheInfo();
   checkUpdate({ auto: true });
+  renderKeyRows(); // 键位可能被上次会话/外部改动过,进页面按内存真值重绘
 }
 
 // ---------- 检查更新 ----------
@@ -168,6 +229,27 @@ async function clearCache() {
   else toastFn(freed > 0 ? `已清理缓存约 ${freed} MB` : '缓存已清理');
 }
 
+// ---------- 播放队列上限 ----------
+function applyQueueLimit(n, note) {
+  const limit = setQueueLimit(n);
+  if (el.queueLimit) el.queueLimit.value = String(limit);
+  if (el.queueLimitState) el.queueLimitState.textContent = `${note || '已保存'}：当前上限 ${limit} 首`;
+  window.__APP_QUEUE_LIMIT = limit; // 测试标记
+  toastFn(`${note || '队列上限已保存'}：${limit} 首`);
+  return limit;
+}
+
+function saveQueueLimit() {
+  const raw = el.queueLimit?.value;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || String(raw).trim() === '') {
+    toastFn(`请输入 ${QUEUE_LIMIT_MIN}–${QUEUE_LIMIT_MAX} 之间的数字`, true);
+    return;
+  }
+  const limit = setQueueLimit(n); // 越界钳制
+  applyQueueLimit(limit, limit === Math.floor(n) ? '队列上限已保存' : '已按范围自动调整并保存');
+}
+
 /** 初始化设置页(ui.js 的 initUI 调用一次) */
 export function initSettingsPane(container, { toast } = {}) {
   if (!container) return;
@@ -201,6 +283,30 @@ export function initSettingsPane(container, { toast } = {}) {
         <div class="settings-hint">清理磁盘缓存不会影响登录态、队列、歌单与本地导入的音乐。</div>
       </div>
       <div class="settings-group">
+        <div class="settings-group-title">播放队列</div>
+        <div class="settings-row">
+          <div class="settings-label">队列上限</div>
+          <div class="settings-value">
+            <input type="number" class="settings-input" id="set-queue-limit" min="${QUEUE_LIMIT_MIN}" max="${QUEUE_LIMIT_MAX}" step="100" value="${QUEUE_LIMIT_DEFAULT}">
+            <span class="settings-unit">首</span>
+          </div>
+        </div>
+        <div class="settings-actions">
+          <button class="chip" id="set-queue-limit-save">保存</button>
+          <button class="chip" id="set-queue-limit-reset">恢复默认</button>
+        </div>
+        <div class="settings-hint">默认 ${QUEUE_LIMIT_DEFAULT} 首（${QUEUE_LIMIT_MIN}–${QUEUE_LIMIT_MAX}）。只限制新增入队，不会裁剪已有队列。</div>
+        <div class="settings-hint" id="set-queue-limit-state"></div>
+      </div>
+      <div class="settings-group">
+        <div class="settings-group-title">键位</div>
+        <div class="settings-hint">点右侧按键后按下新组合键即生效；Esc 取消，Backspace / Delete 清除绑定。输入框内不触发，播放 / 切歌 / 音量以外的界面手势不受影响。</div>
+        <div class="set-key-list" id="set-key-list"></div>
+        <div class="settings-actions">
+          <button class="chip" id="set-key-reset">恢复默认键位</button>
+        </div>
+      </div>
+      <div class="settings-group">
         <div class="settings-group-title">关于</div>
         <div class="settings-row">
           <div class="settings-label">版本</div>
@@ -227,10 +333,29 @@ export function initSettingsPane(container, { toast } = {}) {
   el.updateBtn = container.querySelector('#set-update-check');
   el.updateOpen = container.querySelector('#set-update-open');
   el.updateState = container.querySelector('#set-update-state');
+  el.keyList = container.querySelector('#set-key-list');
+  el.queueLimit = container.querySelector('#set-queue-limit');
+  el.queueLimitState = container.querySelector('#set-queue-limit-state');
   container.querySelector('#set-cache-refresh')?.addEventListener('click', refreshCacheInfo);
   el.chooseDir?.addEventListener('click', chooseDir);
   container.querySelector('#set-clear-btn')?.addEventListener('click', clearCache);
   el.updateBtn?.addEventListener('click', () => checkUpdate());
   el.updateOpen?.addEventListener('click', openRelease);
+  container.querySelector('#set-queue-limit-save')?.addEventListener('click', saveQueueLimit);
+  container.querySelector('#set-queue-limit-reset')?.addEventListener('click', () => {
+    if (el.queueLimit) el.queueLimit.value = String(QUEUE_LIMIT_DEFAULT);
+    applyQueueLimit(QUEUE_LIMIT_DEFAULT, '已恢复默认上限');
+  });
+  if (el.queueLimit) el.queueLimit.value = String(getQueueLimit());
+  window.__APP_QUEUE_LIMIT = getQueueLimit(); // 测试标记
+  container.querySelector('#set-key-reset')?.addEventListener('click', () => {
+    resetBindings();
+    renderKeyRows();
+    toastFn('键位已恢复默认');
+  });
+  initKeybindings(); // 幂等:页面在设置页被打开前也可能要用快捷键
+  bindKeyList();
+  renderKeyRows();
+  onChange(() => renderKeyRows());
   refreshCacheInfo();
 }

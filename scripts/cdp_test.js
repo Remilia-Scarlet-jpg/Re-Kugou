@@ -2732,36 +2732,60 @@ async function newTarget() {
       await ev("document.querySelector('.drawer-tab-btn[data-tab=queue]').click()");
       await poll("document.querySelectorAll('#queue-view [data-i]').length >= 3", 5000);
 
-      // 队尾入队:拿推荐页第一首真实歌
+      // 默认入队 = 「设为下一首」:插到当前播放曲之后(2026-12 先生定调,原默认是队尾)
       await ev("document.querySelector('.drawer-tab-btn[data-tab=browse]').click()");
       await ev("document.querySelector('.nav-item[data-view=recommend]').click()");
       await poll("document.querySelectorAll('#main .song-card').length>0", 20000);
       const firstSong = await ev("document.querySelector('#main .song-card .card-name')?.textContent?.replace(/(酷狗|网易云)$/,'') || ''");
       const beforeAdd = await ev("(async()=>{const {player}=await import('/js/player.js'); return player.getQueue().length;})()");
+      const beforeCur = await ev("(async()=>{const {player}=await import('/js/player.js'); return {i:player.index, name:player.getCurrent()?.name};})()");
       await ev("document.querySelector('#main .song-card .card-queue').click()");
       const added = await poll(`(async()=>{const {player}=await import('/js/player.js'); const q=player.getQueue();
-        return q.length===${beforeAdd + 1} && q[q.length-1].name===${JSON.stringify(firstSong)};})()`, 6000);
-      check('S47 入队:卡片「加入队列」钮 → 追加队尾并提示',
-        added === true && (await ev("[...document.querySelectorAll('.toast')].some(t=>t.textContent.includes('已加入队列'))")) === true,
-        `「${firstSong}」 before=${beforeAdd}`);
+        return q.length===${beforeAdd + 1} && q[${beforeCur.i} + 1].name===${JSON.stringify(firstSong)};})()`, 6000);
+      check('S47 入队:卡片「加入队列」钮 → 默认设为下一首(插到当前曲之后)并提示',
+        added === true && (await ev("[...document.querySelectorAll('.toast')].some(t=>t.textContent.includes('已设为下一首'))")) === true,
+        `「${firstSong}」 before=${beforeAdd} cur=${beforeCur.name}`);
 
-      // 重复入队:去重,队列长度不变,toast 提示已在队列里
+      // 已就在下一首位置:再点不重复占位,只提示已经是下一首
       await ev("document.querySelector('#main .song-card .card-queue').click()");
       await sleep(300);
       const dup = await ev(`(async()=>{const {player}=await import('/js/player.js');
         return { n:player.getQueue().length,
                  toast:[...document.querySelectorAll('.toast')].map(t=>t.textContent).join('|') };})()`);
-      check('S47 入队:重复歌曲去重(长度不变 + 明确提示)',
-        dup?.n === beforeAdd + 1 && dup.toast.includes('已经在队列里'), JSON.stringify(dup));
+      check('S47 入队:已在下一首位置 → 不重复占位,提示已经是下一首',
+        dup?.n === beforeAdd + 1 && dup.toast.includes('已经是下一首'), JSON.stringify(dup));
 
-      // Shift+点击 = 插入下一首(紧邻当前曲之后)
+      // 已在队列里但不在下一首:点入队钮 = 把原位置搬到下一首(不新增、不报「已在队列」)
+      await ev(`(async()=>{const {player}=await import('/js/player.js');
+        const q=player.getQueue(); const i=q.findIndex(s=>s.name===${JSON.stringify(firstSong)});
+        if(i>=0) player.moveInQueue(i,'bottom'); return true;})()`);
+      await sleep(300);
+      await ev("document.querySelector('#main .song-card .card-queue').click()");
+      const movedNext = await poll(`(async()=>{const {player}=await import('/js/player.js'); const q=player.getQueue();
+        return q.length===${beforeAdd + 1} && q[player.index + 1]?.name===${JSON.stringify(firstSong)};})()`, 6000);
+      const movedToast = await ev("[...document.querySelectorAll('.toast')].map(t=>t.textContent).join('|')");
+      check('S47 入队:已在队列的歌再点入队钮 → 原位置移到下一首(不新增)',
+        movedNext === true && movedToast.includes('移到下一首') && movedToast.includes(firstSong),
+        JSON.stringify({ movedNext, movedToast }));
+      // 此时 firstSong 在 index+1(不是队尾):Shift+点击应把它搬到队尾(也不新增、不报「已在队列」)
+      await ev(`(()=>{const b=document.querySelector('#main .song-card .card-queue');
+        b.dispatchEvent(new MouseEvent('click',{bubbles:true,shiftKey:true})); return true;})()`);
+      const movedBottom = await poll(`(async()=>{const {player}=await import('/js/player.js'); const q=player.getQueue();
+        return q.length===${beforeAdd + 1} && q[q.length-1]?.name===${JSON.stringify(firstSong)};})()`, 6000);
+      const movedBottomToast = await ev("[...document.querySelectorAll('.toast')].map(t=>t.textContent).join('|')");
+      check('S47 入队:已在队列的歌 Shift+点击 → 搬到队尾(不新增)',
+        movedBottom === true && movedBottomToast.includes('移到队尾'),
+        JSON.stringify({ movedBottom, movedBottomToast }));
+
+      // Shift+点击 = 追加到队尾(与默认相反)
       await ev(`(()=>{const b=document.querySelectorAll('#main .song-card .card-queue')[1];
         b.dispatchEvent(new MouseEvent('click',{bubbles:true,shiftKey:true})); return true;})()`);
       const ins = await poll(`(async()=>{const {player}=await import('/js/player.js');
         const q=player.getQueue(), i=player.index;
-        return q.length===${beforeAdd + 2} && i>=0 && i+1<q.length && q[i+1].name!==q[i].name;})()`, 6000);
-      check('S47 入队:Shift+点击插到当前曲之后(不打断播放)', ins === true,
-        JSON.stringify(await ev("(async()=>{const {player}=await import('/js/player.js'); const q=player.getQueue(),i=player.index; return {n:q.length,i,next:q[i+1]?.name};})()")));
+        return q.length===${beforeAdd + 2} && q[q.length-1].name!==q[i]?.name;})()`, 6000);
+      const tailToast = await ev("[...document.querySelectorAll('.toast')].map(t=>t.textContent).join('|')");
+      check('S47 入队:Shift+点击 → 追加到队尾并提示', ins === true && tailToast.includes('已追加到队尾'),
+        JSON.stringify(await ev("(async()=>{const {player}=await import('/js/player.js'); const q=player.getQueue(),i=player.index; return {n:q.length,i,next:q[i+1]?.name,tail:q[q.length-1]?.name};})()")));
 
       // ---------- ④ 队列自定义:拖拽排序 / 移除 / 播放指针跟随 ----------
       // 回到干净可控的 3 首队列(前一步混进了真实歌,拖拽断言需要确定的顺序)
@@ -2947,10 +2971,108 @@ async function newTarget() {
         dragTop === 'ok' && afterTop?.n.join(',') === '队列歌三,队列歌一,队列歌二',
         JSON.stringify(afterTop));
 
-      // 清场:队列清空 + 视图偏好复位默认(重跑 S1 仍是卡片)
+      // ---------- ⑥ 队列上限可设置(2026-12 先生定调:默认 5000,设置页可改) ----------
+      // 模块层:默认值 / 钳制 / 持久化
+      const qlMod = await ev(`(async()=>{
+        const m=await import('/js/queue-limit.js');
+        localStorage.removeItem(m.QUEUE_LIMIT_KEY);
+        const d=m.QUEUE_LIMIT_DEFAULT, g0=m.getQueueLimit();
+        const set=m.setQueueLimit(1234), g1=m.getQueueLimit();
+        const lo=m.setQueueLimit(0), hi=m.setQueueLimit(999999999);
+        localStorage.removeItem(m.QUEUE_LIMIT_KEY);
+        return { d, g0, set, g1, lo, hi, min:m.QUEUE_LIMIT_MIN, max:m.QUEUE_LIMIT_MAX };})()`);
+      check('S47 队列上限:默认 5000,设置后落盘生效,越界自动钳制',
+        qlMod?.d === 5000 && qlMod.g0 === 5000 && qlMod.set === 1234 && qlMod.g1 === 1234
+        && qlMod.lo === qlMod.min && qlMod.hi === qlMod.max, JSON.stringify(qlMod));
+
+      // UI:设置页有队列上限输入 + 保存 + 恢复默认
+      await ev("document.querySelector('.drawer-tab-btn[data-tab=settings]').click()");
+      await poll("!document.getElementById('settings-pane').hidden", 3000);
+      const qlUi = await ev(`(()=>{const i=document.getElementById('set-queue-limit');
+        return { input:!!i, val:i?.value||'', save:!!document.getElementById('set-queue-limit-save'),
+                 reset:!!document.getElementById('set-queue-limit-reset'), type:i?.type||'' };})()`);
+      check('S47 队列上限:设置页有输入框 / 保存 / 恢复默认 且初值 5000',
+        qlUi?.input === true && qlUi.save === true && qlUi.reset === true && qlUi.type === 'number' && qlUi.val === '5000',
+        JSON.stringify(qlUi));
+
+      // 改值 → 保存 → 落盘 + 立即生效(addToQueue 读的是新上限)
+      await ev("(()=>{const i=document.getElementById('set-queue-limit'); i.value='2000'; return true;})()");
+      await ev("document.getElementById('set-queue-limit-save').click()");
+      const qlSaved = await ev(`(async()=>{const m=await import('/js/queue-limit.js');
+        return { limit:m.getQueueLimit(), marker:window.__APP_QUEUE_LIMIT,
+                 raw:localStorage.getItem(m.QUEUE_LIMIT_KEY) };})()`);
+      check('S47 队列上限:保存 2000 → 落盘 + 立即生效',
+        qlSaved?.limit === 2000 && qlSaved.marker === 2000 && String(qlSaved.raw).includes('2000'),
+        JSON.stringify(qlSaved));
+
+      // 「只限制新增不裁剪已有」:先把队列置为 3 首,再把上限调到 2 → 队列仍 3 首,新增被拒并提示。
+      // ⚠️ 顺序不能反:restoreQueue 本身按 getQueueLimit() 截断,先设 2 会把 3 首截成 2 首
+      await ev(`(async()=>{
+        const {player}=await import('/js/player.js');
+        player.restoreQueue([
+          {localId:'q1', local:true, name:'队列歌一', artists:'甲', duration:120},
+          {localId:'q2', local:true, name:'队列歌二', artists:'乙', duration:120},
+          {localId:'q3', local:true, name:'队列歌三', artists:'丙', duration:120},
+        ], 0); return true;})()`);
+      await ev(`(async()=>{const m=await import('/js/queue-limit.js'); m.setQueueLimit(2); return true;})()`);
+      const capped = await ev(`(async()=>{const {player}=await import('/js/player.js');
+        const before=player.getQueue().length;
+        const r=player.addToQueue({localId:'qx',local:true,name:'超限歌',artists:'x',duration:1});
+        return { before, after:player.getQueue().length, r,
+                 toast:[...document.querySelectorAll('.toast')].map(t=>t.textContent).join('|') };})()`);
+      check('S47 队列上限:满额拒绝新增并提示,已有队列不被裁剪',
+        capped?.before === 3 && capped.after === 3 && capped.r == null && capped.toast.includes('队列已满'),
+        JSON.stringify(capped));
+
+      // 恢复默认 5000
+      await ev("document.querySelector('#set-queue-limit-reset').click()");
+      const qlReset = await ev("(async()=>{const m=await import('/js/queue-limit.js'); return { limit:m.getQueueLimit(), val:document.getElementById('set-queue-limit')?.value };})()");
+      check('S47 队列上限:恢复默认 → 5000(落盘 + 输入框回填)',
+        qlReset?.limit === 5000 && qlReset.val === '5000', JSON.stringify(qlReset));
+
+      // ---------- ⑦ 队列页搜索(2026-12 先生定调:只从播放队列里检索对应项) ----------
+      await ev("document.querySelector('.drawer-tab-btn[data-tab=queue]').click()");
+      await poll("document.querySelectorAll('#queue-view [data-i]').length === 3", 5000);
+      const qSearchUi = await ev(`(()=>{const i=document.getElementById('queue-search-input');
+        return { input:!!i, placeholder:i?.placeholder||'', clear:!!document.getElementById('queue-search-clear') };})()`);
+      check('S47 队列搜索:队列页有搜索框与清空按钮',
+        qSearchUi?.input === true && qSearchUi.clear === true && /队列/.test(qSearchUi.placeholder),
+        JSON.stringify(qSearchUi));
+
+      // 输入「歌二」→ 只留匹配项,原队列下标保持为 1,队列本身长度不变
+      await ev(`(()=>{const i=document.getElementById('queue-search-input');
+        i.value='歌二'; i.dispatchEvent(new Event('input',{bubbles:true})); return true;})()`);
+      await sleep(200);
+      const filtered = await ev(`(async()=>{const {player}=await import('/js/player.js');
+        const rows=[...document.querySelectorAll('#queue-view [data-i]')];
+        return { n:rows.length, idx:rows.map(r=>r.dataset.i), names:rows.map(r=>r.querySelector('.row-name, .card-name')?.textContent||''),
+                 qlen:player.getQueue().length, sub:document.getElementById('queue-sub')?.textContent||'' };})()`);
+      check('S47 队列搜索:只过滤显示,不改队列;匹配行保留原队列下标',
+        filtered?.n === 1 && filtered.idx.join(',') === '1' && filtered.names[0] === '队列歌二'
+        && filtered.qlen === 3 && /匹配 1 \/ 共 3/.test(filtered.sub || ''), JSON.stringify(filtered));
+
+      // 检索仅限队列:搜一个队列里不存在、但全站可能有的词 → 0 行
+      await ev(`(()=>{const i=document.getElementById('queue-search-input');
+        i.value='周杰伦'; i.dispatchEvent(new Event('input',{bubbles:true})); return true;})()`);
+      await sleep(200);
+      const noMatch = await ev(`({ rows:document.querySelectorAll('#queue-view [data-i]').length,
+        empty:document.querySelector('#queue-view .state-box')?.textContent||'' })`);
+      check('S47 队列搜索:只从播放队列里找(队列里没有的词 → 空态提示)',
+        noMatch?.rows === 0 && /没有匹配/.test(noMatch.empty), JSON.stringify(noMatch));
+
+      // 清空 → 恢复完整 3 首
+      await ev("document.getElementById('queue-search-clear').click()");
+      await sleep(200);
+      const restoredQ = await ev(`(()=>({ rows:document.querySelectorAll('#queue-view [data-i]').length,
+        val:document.getElementById('queue-search-input')?.value||'' }))()`);
+      check('S47 队列搜索:清空搜索 → 完整队列恢复',
+        restoredQ?.rows === 3 && restoredQ.val === '', JSON.stringify(restoredQ));
+
+      // 清场:队列清空 + 视图偏好复位默认(重跑 S1 仍是卡片) + 队列上限复位
       await ev(`(async()=>{const {player}=await import('/js/player.js'); player.clear();
         localStorage.removeItem('vmp.viewmode.v1');
-        localStorage.removeItem('vmp.queue.v1'); return true;})()`);
+        localStorage.removeItem('vmp.queue.v1');
+        localStorage.removeItem('vmp.queuelimit.v1'); return true;})()`);
       await ev("window.__APP_LOCAL_API.reset()");
       await sleep(600);
     });
@@ -3492,10 +3614,11 @@ async function newTarget() {
       })()`);
       check('S55 未登录:三平台都拿不到可写歌单(空列表)', anon?.k === 0 && anon?.n === 0, JSON.stringify(anon));
 
-      // 弹层结构:真实点开「加入歌单」弹层,断言分区标题出现(本地歌单 / 平台歌单)
+      // 弹层结构:真实点开「加入歌单」弹层,断言分区标题出现(本地歌单 / 平台歌单)。
+      // 钩子挂在 window 上(ui.js 不是 export),不是模块命名空间 —— 直接取 window.__APP_ADD_UI_TEST
       const layout = await ev(`(async()=>{
-        const ui = await import('/js/ui.js');
-        ui.__APP_ADD_UI_TEST({source:'kugou', hash:'B3A52A7A958BF0AED0EBFBA2E9A818B7', name:'晴天'});
+        await import('/js/ui.js');
+        window.__APP_ADD_UI_TEST({source:'kugou', hash:'B3A52A7A958BF0AED0EBFBA2E9A818B7', name:'晴天'});
         await new Promise(r=>setTimeout(r,150));
         const heads=[...document.querySelectorAll('.vmp-sec')].map(e=>e.textContent);
         return {heads, secs:heads.length};
@@ -3520,6 +3643,292 @@ async function newTarget() {
         return {isArray:Array.isArray(r)};
       })()`);
       check('S55 网易云:歌单过滤逻辑不抛错并返回数组', filtered?.isArray === true, JSON.stringify(filtered));
+    });
+
+    // S56 键位设置(2026-12-12):设置页「键位」组自定义播放控制快捷键
+    // 覆盖:①组内 8 个动作渲染 ②默认键位生效(空格/方向键/M)③录制改键后新键生效、旧键失效
+    //      ④冲突拒绝 ⑤清除绑定 ⑥恢复默认 ⑦输入框内不触发 ⑧持久化(刷新后仍生效)
+    await step('S56', async () => {
+      const press = async (combo) => {
+        const [code, ...mods] = combo.split('+').reverse();
+        const mod = { ctrlKey: mods.includes('Ctrl'), altKey: mods.includes('Alt'), shiftKey: mods.includes('Shift'), metaKey: mods.includes('Meta') };
+        await ev(`(()=>{window.dispatchEvent(new KeyboardEvent('keydown', { key:'', code:${JSON.stringify(code)}, bubbles:true, ${Object.entries(mod).map(([k, v]) => `${k}:${v}`).join(', ')} })); return true;})()`);
+        await sleep(120);
+      };
+      const lastAction = () => ev("window.__APP_KEYS?.last?.action || ''");
+
+      // 1) 模块与设置页 UI
+      await openDrawer();
+      await ev("document.querySelector('.drawer-tab-btn[data-tab=settings]').click()");
+      const ui = await ev(`(()=>{const l=document.getElementById('set-key-list');
+        return {rows:l?l.querySelectorAll('.set-key-btn').length:0,
+                names:[...document.querySelectorAll('.set-key-name')].map(e=>e.textContent),
+                reset:!!document.getElementById('set-key-reset')};})()`);
+      check('S56 设置页:键位组包含 8 个动作 + 恢复默认入口', ui?.rows === 8 && ui?.reset === true, JSON.stringify(ui));
+      check('S56 设置页:动作名覆盖播放/切歌/音量',
+        ['播放 / 暂停', '下一首', '上一首', '音量 +5%', '静音切换'].every((n) => ui?.names?.includes(n)), JSON.stringify(ui?.names));
+
+      // 2) 默认键位:空格暂停 / → 下一首 / ↑ 音量
+      await press('Space');
+      const playHit = await lastAction();
+      check('S56 默认键:空格命中「播放 / 暂停」', playHit === 'togglePlay', playHit);
+      await press('ArrowRight');
+      const nextHit = await lastAction();
+      check('S56 默认键:→ 命中「下一首」', nextHit === 'next', nextHit);
+      const volBefore = await ev("(async()=>{const {player}=await import('/js/player.js'); return player.volume;})()");
+      await press('ArrowUp');
+      const volAfter = await ev("(async()=>{const {player}=await import('/js/player.js'); return player.volume;})()");
+      check('S56 默认键:↑ 音量 +5%', Math.abs(volAfter - Math.min(1, volBefore + 0.05)) < 1e-6, `${volBefore}→${volAfter}`);
+
+      // 3) 录制改键:点「下一首」按钮 → 按 Ctrl+K → 新键生效、旧键（→）不再切歌
+      const rebind = await ev(`(async()=>{
+        const k = await import('/js/keybindings.js');
+        document.querySelector('.set-key-btn[data-action=next]').click();
+        window.dispatchEvent(new KeyboardEvent('keydown', { key:'k', code:'KeyK', ctrlKey:true, bubbles:true }));
+        await new Promise(r=>setTimeout(r,80));
+        return {b:k.getBindings().next, label:document.querySelector('.set-key-btn[data-action=next]').textContent,
+                custom:document.querySelector('.set-key-btn[data-action=next]').classList.contains('custom'),
+                stored:localStorage.getItem('vmp.keybinds.v1')};
+      })()`);
+      check('S56 改键:录制 Ctrl+K 后写入 next', rebind?.b === 'Ctrl+KeyK' && /Ctrl/.test(rebind?.label || ''),
+        JSON.stringify({ b: rebind?.b, label: rebind?.label }));
+      check('S56 改键:自定义键位高亮 + 落盘', rebind?.custom === true && /Ctrl\+KeyK/.test(rebind?.stored || ''), rebind?.stored);
+      await ev("window.__APP_KEYS.last = null");
+      await press('ArrowRight');
+      check('S56 改键:旧键 → 已不再触发（未被新键占用则无命中）', (await lastAction()) === '', await lastAction());
+      await press('Ctrl+KeyK');
+      check('S56 改键:新键 Ctrl+K 触发下一首', (await lastAction()) === 'next', await lastAction());
+
+      // 4) 冲突:把「上一首」也绑到 Ctrl+K 必须被拒,且原绑定不变
+      const clash = await ev(`(async()=>{
+        const k = await import('/js/keybindings.js');
+        const r = k.setBinding('prev', 'Ctrl+KeyK');
+        return {ok:r.ok, reason:r.reason, who:r.who, prev:k.getBindings().prev};
+      })()`);
+      check('S56 冲突:重复组合被拒绝且给出占用者',
+        clash?.ok === false && clash?.reason === 'conflict' && /下一首/.test(clash?.who || ''), JSON.stringify(clash));
+
+      // 5) 保留键:Esc / Ctrl+B 不可绑定
+      const reserved = await ev(`(async()=>{const k=await import('/js/keybindings.js');
+        return {esc:k.setBinding('mute','Escape').reason, b:k.setBinding('mute','Ctrl+KeyB').reason};})()`);
+      check('S56 保留键:Esc 与 Ctrl+B 被拒', reserved?.esc === 'reserved' && reserved?.b === 'reserved', JSON.stringify(reserved));
+
+      // 6) 清除绑定:Backspace → 显示「未绑定」且按键不再触发
+      const cleared = await ev(`(async()=>{
+        const k = await import('/js/keybindings.js');
+        document.querySelector('.set-key-btn[data-action=togglePlay]').click();
+        window.dispatchEvent(new KeyboardEvent('keydown', { key:'Backspace', code:'Backspace', bubbles:true }));
+        await new Promise(r=>setTimeout(r,80));
+        return {v:k.getBindings().togglePlay, label:document.querySelector('.set-key-btn[data-action=togglePlay]').textContent.trim()};
+      })()`);
+      check('S56 清除:Backspace 解绑并显示「未绑定」', cleared?.v === '' && cleared?.label === '未绑定', JSON.stringify(cleared));
+      await ev("window.__APP_KEYS.last = null");
+      await press('Space');
+      check('S56 清除:空格不再命中', (await lastAction()) === '', await lastAction());
+
+      // 7) 输入框内不触发(焦点在搜索框时按空格不该切播放)
+      const guard = await ev(`(async()=>{
+        const inp=document.getElementById('search-input');
+        const before=window.__APP_KEYS?.last?.action||'';
+        inp.dispatchEvent(new KeyboardEvent('keydown', {key:'KeyM', code:'KeyM', bubbles:true}));
+        return {before, after:window.__APP_KEYS?.last?.action||''};
+      })()`);
+      check('S56 守卫:输入框内按键不触发全局键位', guard?.before === guard?.after, JSON.stringify(guard));
+
+      // 8) 恢复默认:清覆盖表,next 回 →、togglePlay 回空格
+      const reset = await ev(`(async()=>{
+        document.getElementById('set-key-reset').click();
+        await new Promise(r=>setTimeout(r,80));
+        const k = await import('/js/keybindings.js');
+        return {next:k.getBindings().next, play:k.getBindings().togglePlay, stored:localStorage.getItem('vmp.keybinds.v1')};
+      })()`);
+      check('S56 恢复默认:next→→ / 播放→空格 / 覆盖表清空',
+        reset?.next === 'ArrowRight' && reset?.play === 'Space' && !JSON.parse(reset?.stored || '{}')?.next, JSON.stringify(reset));
+
+      // 9) 持久化:改键后重新求值模块(带 ?v= 绕开 ESM 缓存)→ 新实例从 localStorage 读到同一份键位
+      //    不真刷页面:本段紧邻 S9 审计,Page.reload 会带入队列恢复等网络噪声
+      const persisted = await ev(`(async()=>{
+        const k = await import('/js/keybindings.js');
+        k.setBinding('mute','Ctrl+KeyM');
+        const fresh = await import('/js/keybindings.js?fresh=1');
+        const r = {st: fresh.getBindings().mute, raw: JSON.parse(localStorage.getItem('vmp.keybinds.v1')||'{}').mute};
+        k.resetBindings();
+        return r;
+      })()`);
+      check('S56 持久化:落盘后新实例读到同一键位', persisted?.st === 'Ctrl+KeyM' && persisted?.raw === 'Ctrl+KeyM', JSON.stringify(persisted));
+      const afterReset = await ev("window.__APP_KEYS?.bindings?.mute || ''");
+      check('S56 收尾:恢复默认后静音键回到 M', afterReset === 'KeyM', afterReset);
+      await ev("document.querySelector('.drawer-tab-btn[data-tab=browse]').click()");
+    });
+
+    // S58 列表内检索(2026-12 先生定调「播放列表做的是检索功能」):
+    // 歌单曲目/专辑曲目/推荐/搜索结果页顶部检索框,只过滤当前列表,保留原下标,不改队列、不触发全站搜索
+    await step('S58', async () => {
+      await mkWavFixtures();
+      await ev("window.__APP_LOCAL_API.reset()");
+      await ev("(()=>{try{const k='vmp.myplaylists.v1'; const a=JSON.parse(localStorage.getItem(k)||'[]'); localStorage.setItem(k, JSON.stringify(a.filter(p=>!(String(p.specialid||'').startsWith('local:')))));}catch{} return true;})()");
+      await ev("(async()=>{const {createLocalPlaylistFromFiles}=await import('/js/ui.js'); await createLocalPlaylistFromFiles([window.__wavA, window.__wavB]); return true;})()");
+      await openDrawer();
+      await ev("document.querySelector('.nav-item[data-view=my]').click()");
+      await poll("document.querySelectorAll('#main .card').length > 0", 8000);
+      // 只点本地歌单卡(避免前序测试残留的在线歌单卡抢先)
+      await ev(`(()=>{const c=[...document.querySelectorAll('#main .card')].find(x=>/测试静音A/.test(x.querySelector('.card-name')?.textContent||''));
+        (c||document.querySelector('#main .card')).click(); return true;})()`);
+      await poll("document.querySelectorAll('#main .song-row, #main .song-card').length === 2", 8000);
+      const listUi = await ev(`(()=>{const i=document.getElementById('list-search-input');
+        return { input:!!i, clear:!!document.getElementById('list-search-clear'), ph:i?.placeholder||'' };})()`);
+      check('S58 歌单曲目页:有列表内检索框与清空按钮',
+        listUi?.input === true && listUi.clear === true && /当前列表/.test(listUi.ph), JSON.stringify(listUi));
+
+      const globalBefore = await ev("document.getElementById('search-input')?.value || ''");
+      await ev(`(()=>{const i=document.getElementById('list-search-input');
+        i.value='静音B'; i.dispatchEvent(new Event('input',{bubbles:true})); return true;})()`);
+      await sleep(250);
+      const filtered = await ev(`(()=>{
+        const rows=[...document.querySelectorAll('#main .song-row, #main .song-card')];
+        return { n:rows.length, names:rows.map(r=>r.querySelector('.row-name, .card-name')?.textContent||''),
+                 idx:rows.map(r=>r.dataset.i) };})()`);
+      check('S58 列表检索:只过滤当前列表,匹配行保留原下标',
+        filtered?.n === 1 && /静音B/.test(filtered.names[0] || '') && filtered.idx.join(',') === '1',
+        JSON.stringify(filtered));
+
+      // 检索只作用于当前列表:全局搜索框值不动、队列不被改
+      const side = await ev(`(async()=>{const {player}=await import('/js/player.js');
+        return { global:document.getElementById('search-input')?.value||'', queue:player.getQueue().length };})()`);
+      check('S58 列表检索:不触发全站搜索、不改播放队列',
+        side?.global === globalBefore && side.queue === 2, JSON.stringify({ side, globalBefore }));
+
+      // 无匹配 → 空态;清空 → 恢复 2 首
+      await ev(`(()=>{const i=document.getElementById('list-search-input');
+        i.value='不存在的歌名xyz'; i.dispatchEvent(new Event('input',{bubbles:true})); return true;})()`);
+      await sleep(200);
+      const noMatch = await ev(`({ rows:document.querySelectorAll('#main .song-row, #main .song-card').length,
+        text:document.querySelector('#main .state-box')?.textContent||'' })`);
+      check('S58 列表检索:无匹配显示空态', noMatch?.rows === 0 && /没有匹配/.test(noMatch.text), JSON.stringify(noMatch));
+      await ev("document.getElementById('list-search-clear').click()");
+      await sleep(200);
+      const restored = await ev(`({ rows:document.querySelectorAll('#main .song-row, #main .song-card').length,
+        val:document.getElementById('list-search-input')?.value||'' })`);
+      check('S58 列表检索:清空恢复完整列表', restored?.rows === 2 && restored.val === '', JSON.stringify(restored));
+
+      // 推荐页也有同一套列表内检索
+      await ev("document.querySelector('.nav-item[data-view=recommend]').click()");
+      await poll("document.querySelectorAll('#main .song-card, #main .song-row').length > 0", 20000);
+      const recUi = await ev("!!document.querySelector('#main #list-search-input')");
+      check('S58 推荐页:同样有列表内检索框', recUi === true);
+
+      // 清场
+      await ev("(async()=>{const {player}=await import('/js/player.js'); player.clear(); return true;})()");
+      await ev("localStorage.removeItem('vmp.myplaylists.v1')");
+      await ev("window.__APP_LOCAL_API.reset()");
+      await sleep(400);
+    });
+
+    // S57 工坊网页壁纸(2026-12 接入,对齐 dsh-wallpaper-engine 插件):project.json type=web。
+    // ① 清单 web 计数 + HTML 入口 ② 画廊混排 + 网页角标 ③ 入口 HTML 由服务端注入 site-root / WE shim /
+    // 焦点围栏 / 属性 seed / Web Storage 桥,响应带 CORS ④ WebWallGL 宿主页挂出 sandbox iframe
+    // ⑤ 生命周期暂停/恢复 ⑥ POST __we-storage 落盘回种 ⑦ 清除回收
+    await step('S57', async () => {
+      const inv = await ev(`fetch('/api/we/inventory').then(r=>r.json())
+        .then(d=>({ok:d.ok, webCount:d.webCount,
+                   webs:(d.items||[]).filter(i=>i.type==='web'&&i.token&&i.file),
+                   first:(d.items||[]).find(i=>i.type==='web'&&i.token&&i.file)||null}))`);
+      if (!inv?.ok || !inv.webs?.length) {
+        console.log(`SKIP  S57 工坊网页壁纸(本机未检测到网页项目:${JSON.stringify(inv)})`);
+        return;
+      }
+      check('S57 清单:web 项目带 token + HTML 主文件 + webCount',
+        inv.webCount === inv.webs.length && inv.webCount > 0
+        && !!inv.first?.token && /\.html?$/i.test(inv.first.file),
+        JSON.stringify({ webCount: inv.webCount, title: inv.first?.title, file: inv.first?.file }));
+
+      // 服务端注入 + CORS/OPTIONS + 属性 seed(只有声明了 general.properties 的壁纸才有)
+      const inj = await ev(`(async()=>{
+        const w=${JSON.stringify(inv.first)};
+        const base='/api/we/files/'+encodeURIComponent(w.token)+'/';
+        const r=await fetch(base+w.file); const t=await r.text();
+        let pj={}; try{ pj=await (await fetch(base+'project.json')).json(); }catch(e){}
+        const hasProps=!!(pj&&pj.general&&pj.general.properties);
+        const opt=await fetch(base+w.file,{method:'OPTIONS',headers:{Origin:'null','Access-Control-Request-Method':'GET'}});
+        return { status:r.status, ctype:r.headers.get('content-type')||'',
+                 acao:r.headers.get('access-control-allow-origin')||'',
+                 siteRoot:t.includes('window.__weSiteRoot='), shim:t.includes('__weShimInstalled'),
+                 focus:t.includes('__weFocusGuard'), seed:!hasProps||t.includes('__weSeedProps'),
+                 storage:t.includes('__weStorageSeed'),
+                 opt:opt.status, optAcao:opt.headers.get('access-control-allow-origin')||'' };
+      })()`);
+      check('S57 注入:入口 HTML 带 site-root/shim/focus-guard/seed/storage,ACAO * 且 OPTIONS 204',
+        inj?.status === 200 && /text\/html/.test(inj.ctype || '') && inj.acao === '*'
+        && inj.siteRoot === true && inj.shim === true && inj.focus === true && inj.seed === true
+        && inj.storage === true && inj.opt === 204 && inj.optAcao === '*', JSON.stringify(inj));
+
+      await openDrawer();
+      await ev("document.querySelector('.drawer-tab-btn[data-tab=visual]').click()");
+      await poll("!document.getElementById('visual-pane').hidden", 3000);
+      await ev("document.getElementById('wp-scene-pick')?.click()");
+      await poll("document.getElementById('wp-scene-modal')?.classList.contains('open')===true", 6000, 300);
+      const grid = await poll("document.querySelectorAll('#wp-scene-grid .wp-scene-item').length>0", 20000, 500);
+      const gallery = await ev(`(()=>{
+        const items=[...document.querySelectorAll('#wp-scene-grid .wp-scene-item')];
+        const webs=items.filter(b=>b.dataset.type==='web');
+        return { n:items.length, webs:webs.length,
+                 badge:webs[0]?.querySelector('.wp-scene-badge')?.textContent||'',
+                 status:document.getElementById('wp-scene-status')?.textContent||'',
+                 marker:window.__APP_WP_WEB_COUNT||0 };
+      })()`);
+      check('S57 画廊:网页壁纸与场景/视频混排,带「网页」角标 + 状态行计数',
+        grid === true && gallery.webs > 0 && gallery.badge === '网页'
+        && /网页 \d+/.test(gallery.status) && gallery.marker === gallery.webs, JSON.stringify(gallery));
+
+      // 点选第一个网页壁纸 → 宿主 iframe(场景/网页共用 /scene-wallpaper.html)→ 引擎挂 sandbox iframe
+      const picked = await ev(`(()=>{const b=[...document.querySelectorAll('#wp-scene-grid .wp-scene-item')].find(x=>x.dataset.type==='web');
+        if(!b) return null; const t=b.dataset.title; b.click(); return t;})()`);
+      const hasFrame = await poll("!!document.querySelector('.wallpaper-scene')", 8000, 300);
+      const fInfo = await ev(`(()=>{const f=document.querySelector('.wallpaper-scene');
+        return f ? { src:f.getAttribute('src')||'', inLayer:!!f.closest('#wallpaper-layer'),
+                     type:JSON.parse(localStorage.getItem('vmp.wallpaper.v1')||'{}').type||'',
+                     marker:window.__APP_WALLPAPER||'' } : null;})()`);
+      check('S57 套用:出现宿主 iframe(src 指向 /scene-wallpaper.html),配置落盘 type=web',
+        hasFrame === true && !!fInfo && fInfo.inLayer === true
+        && /\/scene-wallpaper\.html\?token=/.test(fInfo.src) && fInfo.type === 'web' && fInfo.marker === 'web',
+        JSON.stringify({ picked, fInfo }));
+
+      const live = await poll("window.__APP_WALLPAPER_API.sceneState().phase==='live'", 90000, 1000);
+      const inner = await ev(`(()=>{const f=document.querySelector('.wallpaper-scene');
+        const d=f&&f.contentDocument; const i=d&&d.querySelector('#wp iframe');
+        return i ? { src:i.getAttribute('src')||'', sandbox:i.getAttribute('sandbox')||'' } : null;})()`);
+      check('S57 渲染:WebWallGL 挂出网页 iframe(sandbox=allow-scripts,src 指向 /api/we/files)',
+        live === true && !!inner && inner.sandbox === 'allow-scripts'
+        && String(inner.src || '').includes('/api/we/files/'),
+        JSON.stringify({ live, inner }));
+
+      await ev('window.__APP_LIFECYCLE_API?.hide?.()');
+      const paused = await poll("window.__APP_WALLPAPER_API.sceneState().paused===true", 6000, 300);
+      await ev('window.__APP_LIFECYCLE_API?.show?.()');
+      const resumed = await poll("window.__APP_WALLPAPER_API.sceneState().paused===false", 10000, 300);
+      check('S57 生命周期:隐藏暂停、恢复续跑', paused === true && resumed === true,
+        `paused=${paused} resumed=${resumed}`);
+
+      // Web Storage:POST → 落盘 → 再次取 HTML 带种子(写回空,不污染)
+      const store = await ev(`(async()=>{
+        const w=${JSON.stringify(inv.first)};
+        const base='/api/we/files/'+encodeURIComponent(w.token)+'/';
+        const post=(body)=>fetch(base+'__we-storage',{method:'POST',
+          headers:{'Content-Type':'text/plain;charset=UTF-8'},body:JSON.stringify(body)});
+        const r=await post({storage:{s57:'ok-57'}}); const j=await r.json().catch(()=>({}));
+        const t=await (await fetch(base+w.file)).text();
+        await post({storage:{}});
+        return { status:r.status, ok:j.ok, injected:t.includes('ok-57') };
+      })()`);
+      check('S57 存储:POST __we-storage 落盘,再次取 HTML 带种子',
+        store?.status === 200 && store?.ok === true && store?.injected === true, JSON.stringify(store));
+
+      await ev('window.__APP_WALLPAPER_API.clearWallpaper()');
+      const cleared = await poll("!document.querySelector('.wallpaper-scene')", 4000, 300);
+      const after = await ev(`({ marker:window.__APP_WALLPAPER||'',
+        type:JSON.parse(localStorage.getItem('vmp.wallpaper.v1')||'{}').type||'' })`);
+      check('S57 清除:宿主 iframe 回收 + 配置回 none',
+        cleared === true && after.type === 'none', JSON.stringify(after));
     });
 
     // S9 控制台/异常审计(始终执行,环境噪声豁免见 isEnvNoise)

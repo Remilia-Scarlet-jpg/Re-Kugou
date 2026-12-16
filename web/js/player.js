@@ -12,6 +12,7 @@ import * as netease from './netease.js';
 import * as qq from './qq.js';
 import * as localMusic from './local-music.js';
 import { CONFIG } from './config.js';
+import { getQueueLimit } from './queue-limit.js';
 import { clamp, debounce } from './utils.js';
 
 const URL_CACHE_TTL = 10 * 60 * 1000; // 解析结果缓存 10 分钟
@@ -194,7 +195,7 @@ class Player {
 
   /** 从持久化恢复队列:只恢复 UI 状态,不自动播放(浏览器要求用户手势) */
   restoreQueue(items, index) {
-    this.queue = items.slice(0, CONFIG.MAX_QUEUE_ITEMS);
+    this.queue = items.slice(0, getQueueLimit());
     this.index = clamp(index, -1, this.queue.length - 1);
     if (this.index >= 0) {
       this._setState('paused');
@@ -203,12 +204,14 @@ class Player {
     }
   }
 
-  /** 加入播放队列(自定义队列):next=true 插到当前曲之后,否则追加队尾。
-   *  队列原本为空时只挂起 + 点亮播放条,不自动出声(浏览器要求用户手势)。 */
-  addToQueue(song, { next = false } = {}) {
+  /** 加入播放队列(自定义队列):**默认插到当前曲之后(下一首)**;{ next:false } 才追加队尾。
+   *  队列原本为空时只挂起 + 点亮播放条,不自动出声(浏览器要求用户手势)。
+   *  上限读 queue-limit.js(设置页可调,默认 5000);满时只拒绝新增、不裁剪已有队列。 */
+  addToQueue(song, { next = true } = {}) {
     if (!song) return null;
-    if (this.queue.length >= CONFIG.MAX_QUEUE_ITEMS) {
-      this._emit('toast', `队列已满(${CONFIG.MAX_QUEUE_ITEMS} 首),先清掉几首吧`);
+    const limit = getQueueLimit();
+    if (this.queue.length >= limit) {
+      this._emit('toast', `队列已满(${limit} 首),可到设置页调整队列上限`);
       return null;
     }
     const at = next && this.index >= 0 ? this.index + 1 : this.queue.length;
@@ -278,10 +281,21 @@ class Player {
     return true;
   }
 
-  /** 一键置顶 / 置底:内部复用 setQueueOrder,当前播放曲的位置跟着重算,不打断播放 */
+  /** 一键置顶 / 置底 / 设为下一首('next'):内部复用 setQueueOrder,当前播放曲的位置跟着重算,不打断播放。
+   *  'next' = 移到当前播放曲之后的那个位置(注意不是「插一份副本」,原位置被搬走,2026-12 先生定调);
+   *  当前曲自己、以及已经在下一首位置上的项返回 false。 */
   moveInQueue(i, where) {
     if (i < 0 || i >= this.queue.length) return false;
     const order = this.queue.map((_, k) => k);
+    if (where === 'next') {
+      if (i === this.index) return false;
+      const target = this.index >= 0 ? this.index + 1 : 0;
+      if (i === target) return false;
+      order.splice(i, 1);
+      const pos = this.index >= 0 ? order.indexOf(this.index) + 1 : 0;
+      order.splice(pos, 0, i);
+      return this.setQueueOrder(order);
+    }
     order.splice(i, 1);
     if (where === 'top') order.unshift(i);
     else if (where === 'bottom') order.push(i);
