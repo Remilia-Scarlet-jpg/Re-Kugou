@@ -3,6 +3,7 @@
 - 工坊网页壁纸：Wallpaper Engine 网页类项目（`type: web`）也能进壁纸库，带 shim、属性 seed、焦点围栏与 Web Storage 持久化桥
 - 播放队列更好用：上限可在设置页调整（默认 5000 首）、「加入队列」默认就是下一首、已在队列的歌会搬到下一首 / 队尾而不重复占位、队列页与各歌曲列表都能在**当前列表内检索**
 - 新增自定义键位：设置页「键位」组可改播放 / 音量 / 切歌 8 个动作，支持组合键
+- 键位可单独设为**全局热键**：每个动作独立勾选「全局」，REKG 失焦 / 最小化后在后台也能触发（默认全关，仅安装版可用）
 
 ## What's Changed
 
@@ -34,10 +35,19 @@
 - 设置页「键位」组：点按键进入录制，Esc 取消、Backspace 清除，恢复默认一键还原；持久化 `vmp.keybinds.v1`（只存与默认不同的项）
 - 测试 S56 十七项
 
+### 键位全局热键
+
+- 键位每行新增「全局」复选框（默认全部关闭）：REKG 失焦 / 最小化时由 Electron 主进程用 `globalShortcut` 注册，后台也能播放 / 切歌 / 调音量；聚焦时 `unregisterAll()`，前台仍由页面 keydown 处理（输入框守卫有效，不双触发）
+- 单键允许设为全局但会弹警告（如 `M` 会抢占其它程序的该按键）；未绑定或无法转 accelerator 的键位开关置灰；浏览器版没有 Electron 桥，全局开关置灰并提示仅安装版可用
+- `vmp.keybinds.v1` 新增 `_global` 字段（只记 true 项，旧格式完全兼容）；清空键位自动关全局，恢复默认一并复位；注册失败（被占用）在设置页提示占用动作名
+- `electron/main.js` 新增 `keys:set-global` IPC 与 `keys:global-fired` 回传，`before-quit` 释放全部全局热键；`electron/preload.js` 新增 `setGlobalKeys` / `onGlobalKey` / `onGlobalStatus`
+- 测试 S59 十六项
+
 ### 测试
 
 - 新增 S56 键位十七项、S57 工坊网页壁纸八项、S58 列表内检索六项；S47 增补入队搬运 + 队列搜索
-- 回归 489 项，485/489 通过（余下为 QQ 上游 `client_search_cp` 已知失效与 GitHub API 限流的环境噪声）
-- 版本号 1.2.5 → **1.2.6**
+- 新增 S59 键位全局热键十六项（Node 逻辑用例 17/17 通过；Chrome / Electron 真机回归待手工复跑）
+- 回归脚本当前共 505 项
+- 版本号 **1.2.6**（本轮为覆盖更新）
 
 **Full Changelog**: https://github.com/Remilia-Scarlet-jpg/Re-Kugou/compare/v1.2.5...v1.2.6
