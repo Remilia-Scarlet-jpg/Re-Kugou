@@ -324,9 +324,31 @@ function applyGlobalKeys() {
 //    OS 把窗口踢出置顶层时它照样返回 true(实测),用它做 if 条件 = 兜底永远不触发。
 const DL_TOP_MS = 400; // 400ms:人眼察觉不到一次重排的间隔,而 CPU 开销可忽略
 let dlTopTimer = null;
+// 拖动中暂停置顶断言(2026-12-27 先生反馈「桌词有概率卡死无法移动」):
+// 原实现在拖动时每个 move 事件都调 setAlwaysOnTop(SetWindowPos),并叠加 400ms 看门狗。
+// 「卡死」未稳定复现,但这种高频 SetWindowPos 与系统 SC_MOVE 模态移动循环存在冲突风险 →
+// 拖动期间 pinLyricsTop 一律 no-op,松开鼠标(移动停下 500ms / 'moved' 事件)后再补一次置顶。
+let dlDragging = false;
+let dlDragResetTimer = null;
+
+function noteDlDragActivity() {
+  dlDragging = true;
+  clearTimeout(dlDragResetTimer);
+  dlDragResetTimer = setTimeout(() => {
+    dlDragging = false;
+    pinLyricsTop();
+  }, 500);
+}
+
+function endDlDrag() {
+  clearTimeout(dlDragResetTimer);
+  dlDragging = false;
+  pinLyricsTop();
+}
 
 function pinLyricsTop() {
   if (!lyricsWindow || lyricsWindow.isDestroyed()) return;
+  if (dlDragging) return; // 拖动中绝不碰 z-order(会打断系统移动循环 → 卡死)
   // Windows 不分 level(macOS 才有 floating/screen-saver 分级),传 screen-saver 无害且语义明确
   lyricsWindow.setAlwaysOnTop(true, 'screen-saver');
 }
@@ -339,6 +361,7 @@ function startDlTopWatch() {
   stopDlTopWatch();
   dlTopTimer = setInterval(() => {
     if (!lyricsWindow || lyricsWindow.isDestroyed()) return stopDlTopWatch();
+    if (dlDragging) return; // 拖动中不刷 z-order
     if (!lyricsWindow.isVisible()) return; // 不可见时不必刷 z-order
     pinLyricsTop();
   }, DL_TOP_MS);
@@ -348,10 +371,16 @@ function installWindowOpenHandler(win) {
   win.webContents.on('did-create-window', (child, details) => {
     if (!/desktop-lyrics\.html/.test(details?.url || '')) return;
     lyricsWindow = child;
+    resetDlMoveSize(); // 新窗口尺寸可能不同,重新取基准
     // 创建即抬到最高层(先做一次,别等第一个 400ms 周期)
     child.setAlwaysOnTop(true, 'screen-saver');
-    // 状态变化时立刻补一次,缩短"沉下去 → 被拉回"的可见时间
-    for (const ev of ['focus', 'blur', 'show', 'move', 'restore']) child.on(ev, pinLyricsTop);
+    // 状态变化时补一次(不含 move —— 原实现 move 每帧都触发放置顶调用,与拖动循环冲突风险高)
+    for (const ev of ['focus', 'blur', 'show', 'restore']) child.on(ev, pinLyricsTop);
+    // 拖动守护:will-move/move 只标记「正在拖」,绝不在此调 setAlwaysOnTop;
+    // 'moved' 松开鼠标后恢复置顶断言
+    child.on('will-move', noteDlDragActivity);
+    child.on('move', noteDlDragActivity);
+    child.on('moved', endDlDrag);
     // 系统主动报告「不再是置顶」时立刻拉回(最直接的信号)
     child.on('always-on-top-changed', (_e, onTop) => { if (!onTop) pinLyricsTop(); });
     startDlTopWatch();
@@ -360,10 +389,13 @@ function installWindowOpenHandler(win) {
       if (lyricsWindow === child) lyricsWindow = null;
       stopDlHitPoll();
       stopDlTopWatch();
+      clearTimeout(dlDragResetTimer);
+      dlDragging = false;
+      resetDlMoveSize();
     });
   });
-  // 主窗被激活/移动时顺手补一次(不能保证小窗跟着重排,但多一层保险,成本仅一次调用)
-  for (const ev of ['focus', 'restore', 'move', 'resize']) win.on(ev, pinLyricsTop);
+  // 主窗被激活/还原时顺手补一次(只留低频事件,去掉 move/resize 避免拖动主窗时刷屏)
+  for (const ev of ['focus', 'restore']) win.on(ev, pinLyricsTop);
   win.webContents.setWindowOpenHandler((details) => {
     if (!/^https?:\/\/(localhost|127\.0\.0\.1):3001\//.test(details.url)) {
       return { action: 'deny' }; // 只放行本应用页面
@@ -386,6 +418,7 @@ function installWindowOpenHandler(win) {
         maximizable: false,
         minimizable: false,
         fullscreenable: false,
+        resizable: false, // 2026-12-27 起拖动改 JS moveTo:关掉系统边缘拉伸,防止拖动时鼠标碰边把窗口放大
         alwaysOnTop: true, // 浏览器版做不到的系统级置顶
         skipTaskbar: true,
         webPreferences: {
@@ -411,7 +444,7 @@ ipcMain.on('win:minimize', (e) => BrowserWindow.fromWebContents(e.sender)?.minim
 // 但点击必然伴随鼠标移动,于是鼠标一进歌词区域就永远"可点",歌词区等于完全挡住桌面,锁定形同虚设。
 // 现在彻底去掉时间宽限,只认控件区矩形:歌词本体的每一寸都立即穿透。
 const DL_HOT_H = 44; // 控件区高度(DIP;含 A−/A+/透明度/🔒/✕ 那一行)
-const DL_HOT_W = 260; // 控件区宽度(DIP,贴窗口右边缘;五个控件约 224 + 右内边距 20,留余量防边缘漏点)
+const DL_HOT_W = 320; // 控件区宽度(DIP,贴窗口右边缘;2026-12-27 加入「位置」后 6 控件约 262 + 右内边距 20,留余量防边缘漏点)
 let dlLocked = false;
 let dlHitTimer = null;
 let dlIgnoring = null; // 已下发的 ignore 值(去抖,避免每 60ms 调一次 API)
@@ -456,6 +489,25 @@ ipcMain.on('dl:lock', (_e, locked) => {
   if (dlLocked) startDlHitPoll();
   else { stopDlHitPoll(); applyDlIgnore(false); }
 });
+// 桌词小窗移动(JS 拖动 / 位置预设) —— 2026-12-27
+// 为什么走主进程 setBounds 而不是渲染进程 window.moveTo:实测 1.5 缩放(150% DPI)下,
+// 对奇数 DIP 横坐标重复 moveTo/setPosition 会累积 +1px 舍入,窗口越拖越宽(562→582…);
+// setBounds 显式带当前宽高则不累积(最多 1px 取整)。尺寸仅在首次调用时取一次并记住,
+// 避免把已增长的宽度当基准。
+let dlMoveSize = null; // { width, height } 拖动期间固定尺寸
+ipcMain.on('dl:move-to', (_e, x, y) => {
+  if (!lyricsWindow || lyricsWindow.isDestroyed()) return;
+  const nx = Math.round(Number(x));
+  const ny = Math.round(Number(y));
+  if (!Number.isFinite(nx) || !Number.isFinite(ny)) return;
+  if (!dlMoveSize) {
+    const b = lyricsWindow.getBounds();
+    dlMoveSize = { width: b.width, height: b.height };
+  }
+  lyricsWindow.setBounds({ x: nx, y: ny, width: dlMoveSize.width, height: dlMoveSize.height });
+});
+// 小窗重开/关闭时清掉尺寸缓存(下一次窗口尺寸可能不同)
+function resetDlMoveSize() { dlMoveSize = null; }
 ipcMain.on('win:toggle-maximize', (e) => {
   const w = BrowserWindow.fromWebContents(e.sender);
   if (w) { w.isMaximized() ? w.unmaximize() : w.maximize(); }

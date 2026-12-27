@@ -14,9 +14,29 @@
         <button id="dl-font-down" class="chip" title="减小字号">A−</button>
         <button id="dl-font-up" class="chip" title="增大字号">A+</button>
         <input id="dl-opacity" type="range" min="0.28" max="1" step="0.02" value="0.92" title="透明度">
+        <button id="dl-pos" class="chip" title="位置预设">位置</button>
         <button id="dl-lock" class="chip" title="锁定(锁定时鼠标可穿透,解锁定在主窗播放条)">🔓</button>
         <button id="dl-close" class="chip" title="关闭">✕</button>
       </span>
+    </div>
+    <div id="dl-pos-menu" class="dl-pos-menu" hidden>
+      <div class="dl-pos-title">位置预设</div>
+      <div class="dl-pos-grid" id="dl-pos-grid">
+        <button class="chip dl-pos-btn" data-pos="top-left">左上</button>
+        <button class="chip dl-pos-btn" data-pos="top-center">上方居中</button>
+        <button class="chip dl-pos-btn" data-pos="top-right">右上</button>
+        <button class="chip dl-pos-btn" data-pos="middle-left">左中</button>
+        <button class="chip dl-pos-btn" data-pos="center">屏幕居中</button>
+        <button class="chip dl-pos-btn" data-pos="middle-right">右中</button>
+        <button class="chip dl-pos-btn" data-pos="bottom-left">左下</button>
+        <button class="chip dl-pos-btn" data-pos="bottom-center">下方居中</button>
+        <button class="chip dl-pos-btn" data-pos="bottom-right">右下</button>
+      </div>
+      <div class="dl-pos-custom">
+        <input id="dl-pos-name" class="dl-pos-name" type="text" maxlength="12" placeholder="自定义预设名">
+        <button id="dl-pos-save" class="chip" title="把当前位置保存为预设">保存当前</button>
+      </div>
+      <div class="dl-pos-list" id="dl-pos-list"></div>
     </div>
     <div id="dl-current" class="dl-current">等待主窗连接…</div>
     <div id="dl-trans" class="dl-trans"></div>

@@ -34,6 +34,7 @@ export const FX_DEFAULTS = {
   bgDuck: false,      // 音乐播放时静音壁纸(默认关:拉了音量就该出声;开着会让「没声音」看起来像 bug)
   // 桌面歌词小窗
   dlFontSize: 40,
+  dlCurFontSize: 24, // 当前句字号(px;2026-12-27 新增,此前固定 24px);滑杆只调当前句
   dlOpacity: 0.92,
   transFontSize: 16, // 译文字号(px);12–28,默认 16 = 当前句 24px 的 2/3
   lyricColor: '#f6fdff', // 当前句颜色(原写死在 CSS 的 --lyric-primary)
@@ -66,6 +67,7 @@ export const FX_SPECS = {
   bgVolume: [0, 1, 0.05],
   bgDuck: [0, 1, 1],
   dlFontSize: [24, 64, 2],
+  dlCurFontSize: [12, 64, 1],
   dlOpacity: [0.28, 1, 0.02],
   transFontSize: [12, 28, 1],
   colorDrawer: [0, 1, 1],

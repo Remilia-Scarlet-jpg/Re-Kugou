@@ -4049,6 +4049,113 @@ async function newTarget() {
         cleared === true && after.type === 'none', JSON.stringify(after));
     });
 
+    // S60 桌词位置预设(2026-12-27 先生要求):九宫格内置预设(下方居中等) + 自定义预设
+    // + 拖动改 JS 拖动后不再因主进程 setAlwaysOnTop 打断系统移动循环而卡死
+    await step('S60', async () => {
+      await ev("localStorage.removeItem('vmp.dlPosPresets.v1')");
+      await ev("document.getElementById('desktop-lyrics-btn').click()");
+      check('S60 桌词:打开小窗', await poll("window.__APP_DESKTOP_LYRICS === '1'", 5000));
+      const t60 = await attachTarget('desktop-lyrics.html');
+      check('S60 小窗:目标存在', !!t60);
+      if (!t60) return;
+      const ws60 = new WebSocket(t60.webSocketDebuggerUrl);
+      await new Promise((res, rej) => { ws60.onopen = res; ws60.onerror = () => rej(new Error('ws60 connect failed')); });
+      const cdp60 = new CDP(ws60);
+      await cdp60.send('Runtime.enable');
+      await cdp60.send('Log.enable');
+      const ev60 = async (expr) => {
+        const r = await cdp60.send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true });
+        if (r.exceptionDetails) throw new Error('小窗异常: ' + ((r.exceptionDetails.exception?.description || r.exceptionDetails.text || 'unknown').slice(0, 200)) + ' @ ' + expr.slice(0, 80));
+        return r.result?.value;
+      };
+      const poll60 = async (expr, timeout = 4000, interval = 250) => {
+        const t0 = Date.now();
+        while (Date.now() - t0 < timeout) {
+          try { if (await ev60(expr)) return true; } catch { return false; }
+          await sleep(interval);
+        }
+        return false;
+      };
+      check('S60 小窗:有「位置」按钮且菜单默认隐藏',
+        await ev60("!!document.getElementById('dl-pos') && document.getElementById('dl-pos-menu').hidden === true") === true);
+      // 未锁定态显示窗口边框(2026-12-27 新增);锁定态隐藏
+      check('S60 小窗:未锁定显示边框',
+        await ev60("document.documentElement.dataset.locked !== '1' && getComputedStyle(document.getElementById('dl-root')).boxShadow !== 'none'") === true);
+      await ev60("document.getElementById('dl-pos').click(); true");
+      check('S60 菜单:打开后 9 个内置预设可见',
+        await poll60("(()=>{const m=document.getElementById('dl-pos-menu'); return !m.hidden && m.querySelectorAll('.dl-pos-btn').length===9;})()"));
+      // 下方居中:目标坐标 = 可用工作区居中、贴底留 16px 边距
+      await ev60("document.querySelector('.dl-pos-btn[data-pos=bottom-center]').click(); true");
+      const pos1 = await ev60(`(()=>{const a=window.screen; const w=window.outerWidth, h=window.outerHeight;
+        const m=16; const sx=a.availLeft||0, sy=a.availTop||0;
+        const ex=Math.round(sx+(a.availWidth-w)/2), ey=Math.round(sy+(a.availHeight-h))-m;
+        const got=window.__APP_DL_POS_LAST||null;
+        return {ex, ey, got, menuHidden:document.getElementById('dl-pos-menu').hidden};})()`);
+      check('S60 下方居中:目标坐标正确 + 菜单自动关闭',
+        !!pos1?.got && Math.abs(pos1.got.x - pos1.ex) <= 2 && Math.abs(pos1.got.y - pos1.ey) <= 2 && pos1.menuHidden === true,
+        JSON.stringify(pos1));
+      // 自定义预设:保存当前 → 列表出现 → 删除
+      await ev60("document.getElementById('dl-pos').click(); true");
+      await poll60("!document.getElementById('dl-pos-menu').hidden");
+      await ev60("(()=>{const i=document.getElementById('dl-pos-name'); i.value='我的位置'; document.getElementById('dl-pos-save').click(); return true;})()");
+      const saved = await ev60(`(()=>{try{const a=JSON.parse(localStorage.getItem('vmp.dlPosPresets.v1')||'[]');
+        return {n:a.length, name:a[0]?.name, rows:document.querySelectorAll('#dl-pos-list .dl-pos-row').length};}catch(e){return {err:e.message};}})()`);
+      check('S60 自定义预设:保存落盘 + 列表渲染',
+        saved?.n === 1 && saved?.name === '我的位置' && saved?.rows === 1, JSON.stringify(saved));
+      await ev60("document.querySelector('#dl-pos-list .dl-pos-del').click(); true");
+      check('S60 自定义预设:删除后本地清空 + 列表归零',
+        await poll60("(()=>{try{return JSON.parse(localStorage.getItem('vmp.dlPosPresets.v1')||'[]').length===0 && document.querySelectorAll('#dl-pos-list .dl-pos-row').length===0;}catch(e){return false;}})()"));
+      // Esc 关闭菜单
+      await ev60("document.getElementById('dl-pos').click(); true");
+      await poll60("!document.getElementById('dl-pos-menu').hidden");
+      await ev60("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true})); true");
+      check('S60 菜单:Esc 可关闭', await poll60("document.getElementById('dl-pos-menu').hidden === true"));
+      // 视觉面板「桌词」组里也有同一套位置预设(2026-12-27 追加)
+      await openDrawer();
+      await ev("document.querySelector('.drawer-tab-btn[data-tab=visual]').click()");
+      await poll("!document.getElementById('visual-pane').hidden", 3000);
+      const vp = await ev(`(()=>{const g=document.getElementById('fx-dlpos');
+        return { has:!!g, btns:g?g.querySelectorAll('.fx-dlpos-btn').length:0,
+                 inDl:!!g && g.closest('.fx-group')?.querySelector('.fx-group-head')?.textContent==='桌词' };})()`);
+      check('S60 视觉面板:桌词组内有位置预设九宫格',
+        vp?.has === true && vp.btns === 9 && vp.inDl === true, JSON.stringify(vp));
+      // 当前句大小滑杆(2026-12-27 新增,放在视觉面板「桌词」组)
+      const curSizeUi = await ev(`(()=>{const s=document.getElementById('fx-dlCurFontSize');
+        return { exists:!!s, type:s?.type, inGroup:!!s && s.closest('.fx-group')?.querySelector('.fx-group-head')?.textContent==='桌词' };})()`);
+      check('S60 视觉面板:桌词组内有「当前句大小」滑杆',
+        curSizeUi?.exists === true && curSizeUi.type === 'range' && curSizeUi.inGroup === true, JSON.stringify(curSizeUi));
+      await ev("(async()=>{const fx=await import('/js/fx.js'); fx.setFx('dlCurFontSize', 36); return true;})()");
+      check('S60 当前句大小:视觉面板调节 → 小窗当前句字号同步 36px',
+        await poll60("getComputedStyle(document.getElementById('dl-current')).fontSize === '36px'"));
+      await ev("(async()=>{const fx=await import('/js/fx.js'); fx.setFx('dlCurFontSize', 24); return true;})()");
+      await poll60("getComputedStyle(document.getElementById('dl-current')).fontSize === '24px'");
+      await ev("document.querySelector('#fx-dlpos .fx-dlpos-btn[data-pos=top-center]').click(); true");
+      const pos2 = await ev60(`(()=>{const a=window.screen; const w=window.outerWidth;
+        const ex=Math.round((a.availLeft||0)+(a.availWidth-w)/2), ey=(a.availTop||0)+16;
+        return {ex, ey, got:window.__APP_DL_POS_LAST||null};})()`);
+      check('S60 视觉面板:点上方居中 → 小窗收到坐标',
+        !!pos2?.got && Math.abs(pos2.got.x - pos2.ex) <= 2 && Math.abs(pos2.got.y - pos2.ey) <= 2,
+        JSON.stringify(pos2));
+      await ev("(()=>{const i=document.getElementById('fx-dlpos-name'); i.value='面板预设'; document.getElementById('fx-dlpos-save').click(); return true;})()");
+      check('S60 视觉面板:保存当前 → 落盘 + 列表渲染',
+        await poll("(()=>{try{return JSON.parse(localStorage.getItem('vmp.dlPosPresets.v1')||'[]').some(p=>p.name==='面板预设') && document.querySelectorAll('#fx-dlpos-list .fx-dlpos-row').length===1;}catch(e){return false;}})()"));
+      await ev("document.querySelector('#fx-dlpos-list .fx-dlpos-del').click(); true");
+      check('S60 视觉面板:删除预设 → 本地清空 + 列表归零',
+        await poll("(()=>{try{return JSON.parse(localStorage.getItem('vmp.dlPosPresets.v1')||'[]').length===0 && document.querySelectorAll('#fx-dlpos-list .fx-dlpos-row').length===0;}catch(e){return false;}})()"));
+      // 锁定态:菜单强制隐藏(不能残留可点浮层)
+      await ev("document.getElementById('dl-lock-btn').click()");
+      check('S60 锁定态:菜单不可见', await poll60("document.getElementById('dl-lock').closest('.dl-ctrls') && getComputedStyle(document.getElementById('dl-pos')).display==='none'"));
+      check('S60 锁定态:边框隐藏',
+        await poll60("document.documentElement.dataset.locked === '1' && getComputedStyle(document.getElementById('dl-root')).boxShadow === 'none'"));
+      await ev("document.getElementById('dl-lock-btn').click()"); // 解锁
+      check('S60 解锁:边框恢复显示',
+        await poll60("document.documentElement.dataset.locked === '0' && getComputedStyle(document.getElementById('dl-root')).boxShadow !== 'none'"));
+      try { ws60.close(); } catch {}
+      await ev("window.__APP_DESKTOP_LYRICS === '1' && document.getElementById('desktop-lyrics-btn').click(), true");
+      await poll("window.__APP_DESKTOP_LYRICS === '0'", 3000);
+      await ev("localStorage.removeItem('vmp.dlPosPresets.v1')");
+    });
+
     // S9 控制台/异常审计(始终执行,环境噪声豁免见 isEnvNoise)
     const errs = [...cdp.exceptions, ...cdp.consoleErrors].filter((e) => !isEnvNoise(e));
     check('S9 全程无未捕获异常/控制台报错', errs.length === 0, errs.slice(0, 3).join(' | '));

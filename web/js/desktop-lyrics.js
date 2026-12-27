@@ -117,6 +117,7 @@ function buildSnapshot() {
       receivedAt: Date.now(), // 墙钟:跨窗口可比(performance.now 每窗 timeOrigin 不同)
     },
     fontSize: getFx().dlFontSize,
+    curFontSize: getFx().dlCurFontSize, // 当前句字号(2026-12-27 新增,视觉面板「桌词」可调)
     opacity: getFx().dlOpacity,
     transFontSize: getFx().transFontSize, // 译文大小(px)
     lyricColor: getFx().lyricColor,       // 当前句颜色
@@ -189,7 +190,7 @@ export function initDesktopLyrics() {
   // fx 面板改桌词参数(字号/透明度/译文大小/歌词颜色/译文颜色) → 立即推小窗
   // (小窗 setFx 请求 → setFx → 本订阅回声,双向收敛)
   subscribe((path) => {
-    if (path === 'dlFontSize' || path === 'dlOpacity'
+    if (path === 'dlFontSize' || path === 'dlCurFontSize' || path === 'dlOpacity'
       || path === 'transFontSize' || path === 'lyricColor' || path === 'transColor'
       || path === 'colorDl') push(true);
   });

@@ -31,7 +31,12 @@ body { font-family: system-ui, "Microsoft YaHei", sans-serif; }
   user-select: none;
   -webkit-user-select: none;
   overflow: hidden;
+  border-radius: 14px;
+  /* 未锁定态显示窗口边框(2026-12-27 先生要求);用 inset box-shadow 画线,
+     不新增 border 属性(全站零 border 铁律)。锁定后由下方规则隐藏。 */
+  box-shadow: inset 0 0 0 1px rgba(0, 245, 212, .42), inset 0 0 0 2px rgba(255, 255, 255, .05);
 }
+html[data-locked="1"] #dl-root { box-shadow: none; }
 .dl-drag {
   display: flex;
   align-items: center;
@@ -120,11 +125,51 @@ html[data-electron] #dl-root { background: transparent; }
 /* ⚠️ 必须写 data-locked="1":view.js 解锁时是 `dataset.locked = '0'`(不是删属性),
    而 `html[data-locked]` 是「属性存在即匹配」—— 写成单属性选择器会让解锁后控件永远回不来
    (2026-11-17 先生实测「解锁了功能呢」即此 bug;旧版 opacity 淡化规则同样一直生效,只是不明显)。 */
-html[data-locked="1"] #dl-drag { -webkit-app-region: no-drag; cursor: default; }
+html[data-locked="1"] #dl-drag { cursor: default; }
 html[data-locked="1"] .dl-ctrls > :not(#dl-lock) { display: none; }
 html[data-locked="1"] #dl-lock { opacity: .55; transition: opacity .18s ease; }
 html[data-locked="1"][data-hit="1"] #dl-lock { opacity: .95; }
-/* Electron 原生窗口拖拽:手柄走 app-region(与系统边缘 resize 互斥,拖动不误触放大);
-   手柄内的控件(A−/A+/滑杆/✕)恢复可点(no-drag)。浏览器模式忽略(app-region 无效)。 */
-html[data-electron] #dl-drag { -webkit-app-region: drag; }
-html[data-electron] #dl-drag .dl-ctrls { -webkit-app-region: no-drag; }
+html[data-locked="1"] #dl-pos-menu { display: none !important; }
+/* 拖动(2026-12-27 起改为 JS 拖动:pointerdown/move + window.moveTo):
+   不再用 -webkit-app-region:drag —— 系统移动循环会被主进程每 400ms 的 setAlwaysOnTop 断言打断,
+   表现为「有概率卡死拖不动」。CSS 这里只保留 cursor。 */
+html[data-electron] #dl-drag { -webkit-app-region: no-drag; }
+html[data-dragging="1"] { cursor: grabbing; }
+/* 位置预设菜单(2026-12-27):在窗内弹出的深色浮层,无边框(铁律 #6) */
+#dl-root { position: relative; }
+.dl-pos-menu {
+  position: absolute;
+  top: 38px;
+  right: 20px;
+  width: 244px;
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  padding: 10px;
+  border-radius: 14px;
+  background: rgba(10, 13, 17, .88);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .08), 0 12px 32px rgba(0, 0, 0, .45);
+  color: var(--lyric-primary);
+  z-index: 9;
+}
+.dl-pos-menu[hidden] { display: none; }
+.dl-pos-title { font-size: 12px; opacity: .72; margin: 0 0 8px 2px; letter-spacing: .08em; }
+.dl-pos-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.dl-pos-grid .chip { width: 100%; padding: 5px 0; font-size: 11.5px; white-space: nowrap; text-align: center; }
+.dl-pos-custom { display: flex; gap: 6px; margin-top: 10px; }
+.dl-pos-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: none;
+  outline: none;
+  border-radius: 10px;
+  padding: 5px 8px;
+  font-size: 11.5px;
+  background: rgba(255, 255, 255, .08);
+  color: var(--lyric-primary);
+}
+.dl-pos-name::placeholder { color: rgba(255, 255, 255, .4); }
+.dl-pos-name:focus { box-shadow: 0 0 0 2px rgba(0, 245, 212, .45); }
+.dl-pos-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.dl-pos-row { display: flex; gap: 6px; }
+.dl-pos-apply { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
+.dl-pos-del { flex: 0 0 auto; }

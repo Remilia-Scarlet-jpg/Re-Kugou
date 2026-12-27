@@ -1958,6 +1958,39 @@ input[type="range"]:disabled { opacity: 0.35; cursor: default; }
   justify-content: flex-end;
   padding-top: 2px;
 }
+/* 桌词位置预设(2026-12-27:视觉面板「桌词」组内的九宫格 + 自定义预设,无边框) */
+.fx-dlpos-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.fx-dlpos-grid .chip {
+  width: 100%;
+  padding: 4px 0;
+  font-size: 11.5px;
+  text-align: center;
+  white-space: nowrap;
+}
+.fx-dlpos-custom {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 6px;
+}
+.fx-dlpos-custom .fx-slot-name { flex: 1 1 auto; }
+.fx-dlpos-list { display: flex; flex-direction: column; gap: 6px; }
+.fx-dlpos-row { display: flex; gap: 6px; }
+.fx-dlpos-apply {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+.fx-dlpos-del { flex: 0 0 auto; }
+.fx-dlpos-hint { font-size: 11px; }
 
 /* ============ Electron 壳(仅安装版;唯一 border 例外仍是 .spinner,本区块零边框) ============ */
 #win-bar {
