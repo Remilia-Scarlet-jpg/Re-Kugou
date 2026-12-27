@@ -381,8 +381,10 @@ function installWindowOpenHandler(win) {
     child.on('will-move', noteDlDragActivity);
     child.on('move', noteDlDragActivity);
     child.on('moved', endDlDrag);
-    // 用户拖动边缘调整大小 → 下次 JS 拖动必须用新尺寸(否则 setBounds 会把窗口弹回旧尺寸)
-    child.on('resize', resetDlMoveSize);
+    // 用户拖动边缘调整大小 → 下次 JS 拖动必须用新尺寸(否则 setBounds 会把窗口弹回旧尺寸)。
+    // 必须用 will-resize(只在用户手动调整边缘时触发)而不是 resize:150% DPI 下程序化 setBounds
+    // 也会让 resize 以 +1px 触发,若在拖动中清尺寸缓存,下一次 move-to 会读到变大的尺寸并累积(拖动时窗口变大)
+    child.on('will-resize', resetDlMoveSize);
     // 系统主动报告「不再是置顶」时立刻拉回(最直接的信号)
     child.on('always-on-top-changed', (_e, onTop) => { if (!onTop) pinLyricsTop(); });
     startDlTopWatch();

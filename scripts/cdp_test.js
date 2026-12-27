@@ -4079,9 +4079,10 @@ async function newTarget() {
       // 可调整大小(2026-12-27 回归):主进程保持 resizable:true,用户调整后清 dlMoveSize;
       // 拖动条边缘 8px 让给系统 resize(真实鼠标拖右边缘验证过)
       const mainSrc60 = fs.readFileSync(path.join(__dirname, '..', 'electron', 'main.js'), 'utf8');
-      check('S60 小窗:主进程保持可调整大小(resizable: true + resize 清拖动尺寸缓存)',
+      check('S60 小窗:主进程保持可调整大小(resizable: true + will-resize 清拖动尺寸缓存)',
         /resizable:\s*true/.test(mainSrc60) && !/resizable:\s*false/.test(mainSrc60)
-        && /child\.on\('resize',\s*resetDlMoveSize\)/.test(mainSrc60));
+        && /child\.on\('will-resize',\s*resetDlMoveSize\)/.test(mainSrc60)
+        && !/child\.on\('resize',\s*resetDlMoveSize\)/.test(mainSrc60));
       check('S60 小窗:窗口边缘 8px 不启动拖动(留给系统调整大小)',
         await ev60("(async()=>{const m=await import('/js/dl-position.js'); return m.isWindowResizeEdge(100,2,560,300)===true && m.isWindowResizeEdge(100,20,560,300)===false;})()") === true);
       check('S60 小窗:有「位置」按钮且菜单默认隐藏',
