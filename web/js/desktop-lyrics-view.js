@@ -10,7 +10,7 @@
 import { findLineIndex } from './lyrics.js';
 import {
   BUILTIN_POS,
-  posFromFraction, currentFraction, loadCustomPos, saveCustomPos,
+  posFromFraction, currentFraction, loadCustomPos, saveCustomPos, isWindowResizeEdge,
 } from './dl-position.js';
 
 const CHANNEL = 'vmp-desktop-lyrics-v1';
@@ -210,6 +210,8 @@ el.drag.addEventListener('pointerdown', (e) => {
   if (locked) return; // 锁定后禁止拖动(安装版整窗穿透,浏览器模式靠这里挡)
   if (e.button !== 0) return;
   if (e.target.closest('button, input')) return;
+  // 窗口可调整大小(2026-12-27 恢复):落在边缘 8px 的按下交给系统 resize,不启动拖动
+  if (window.__APP_CONFIG__?.electron && isWindowResizeEdge(e.clientX, e.clientY, window.innerWidth, window.innerHeight)) return;
   dragStart = { x: e.screenX, y: e.screenY, winX: window.screenX, winY: window.screenY };
   dragMoved = false;
   el.drag.setPointerCapture(e.pointerId);

@@ -16,6 +16,14 @@ export const BUILTIN_POS = {
 
 export const clamp01 = (v) => Math.min(1, Math.max(0, Number(v) || 0));
 
+/** 指针是否落在窗口边缘的系统「调整大小」热区(8px)。
+ *  小窗恢复可调整大小后,拖动条在边缘不启动 JS 拖动,把这段让给系统 resize(2026-12-27)。 */
+export const DL_RESIZE_EDGE = 8;
+export function isWindowResizeEdge(clientX, clientY, innerW, innerH) {
+  return clientX <= DL_RESIZE_EDGE || clientY <= DL_RESIZE_EDGE
+    || clientX >= innerW - DL_RESIZE_EDGE || clientY >= innerH - DL_RESIZE_EDGE;
+}
+
 /** 当前窗口所在屏幕的可用工作区(Chromium:screen 跟随窗口所在显示器) */
 export function workArea() {
   const s = window.screen;

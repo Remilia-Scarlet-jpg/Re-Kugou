@@ -381,6 +381,8 @@ function installWindowOpenHandler(win) {
     child.on('will-move', noteDlDragActivity);
     child.on('move', noteDlDragActivity);
     child.on('moved', endDlDrag);
+    // 用户拖动边缘调整大小 → 下次 JS 拖动必须用新尺寸(否则 setBounds 会把窗口弹回旧尺寸)
+    child.on('resize', resetDlMoveSize);
     // 系统主动报告「不再是置顶」时立刻拉回(最直接的信号)
     child.on('always-on-top-changed', (_e, onTop) => { if (!onTop) pinLyricsTop(); });
     startDlTopWatch();
@@ -418,7 +420,7 @@ function installWindowOpenHandler(win) {
         maximizable: false,
         minimizable: false,
         fullscreenable: false,
-        resizable: false, // 2026-12-27 起拖动改 JS moveTo:关掉系统边缘拉伸,防止拖动时鼠标碰边把窗口放大
+        resizable: true, // 恢复可调整大小(用户反馈 1.2.7 无法调整窗口大小);边缘让给系统 resize,拖动条边缘 8px 不启动拖动
         alwaysOnTop: true, // 浏览器版做不到的系统级置顶
         skipTaskbar: true,
         webPreferences: {
