@@ -15,7 +15,7 @@ import {
 } from './keybindings.js';
 
 const TRANS_KEY = 'vmp.lyricTrans.v1';
-const FALLBACK_VERSION = '1.2.6';
+const FALLBACK_VERSION = '1.2.7';
 
 let el = {};
 let toastFn = (msg, warn) => {};
