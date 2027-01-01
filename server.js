@@ -14,10 +14,14 @@ const https = require('node:https');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const os = require('node:os');
+const { spawn } = require('node:child_process');
 const weDiscovery = require('./electron/we-discovery.js');
 const weWeb = require('./electron/we-web.js');
+const { createPartyService } = require('./party/service.js');
 
 const PORT = Number(process.env.PORT || process.argv[2] || 3001);
+const PARTY_PORT = Number(process.env.PARTY_PORT || 3006);
 const WEB_DIR = path.join(__dirname, 'web');
 
 const MIME = {
@@ -1474,6 +1478,215 @@ function checkUpdate(res, refresh) {
   });
 }
 
+// ---------- 联机听歌(party)独立房间服务:默认关闭,开关才监听 ----------
+// 不开启时没有监听端口、没有后台轮询;独立部署用 party/server.js(同一份 service.js)。
+let partySvc = null;
+let partyTunnelChild = null;
+let partyTunnelState = { running: false, starting: false, url: '', error: '' };
+
+function partyLanUrls(port) {
+  const out = [];
+  try {
+    for (const list of Object.values(os.networkInterfaces())) {
+      for (const it of list || []) {
+        if (it && it.family === 'IPv4' && !it.internal) out.push(`http://${it.address}:${port}/`);
+      }
+    }
+  } catch { /* 网卡枚举失败忽略 */ }
+  return out;
+}
+
+function partyStatusPayload() {
+  if (!partySvc) {
+    return { ok: true, running: false, port: PARTY_PORT, mode: null, host: null, url: null, lanUrls: [] };
+  }
+  const st = partySvc.status();
+  const mode = st.host === '0.0.0.0' || st.host === '::' ? 'lan' : 'local';
+  return { ok: true, ...st, mode, lanUrls: mode === 'lan' ? partyLanUrls(st.port) : [] };
+}
+
+async function partyStart(mode) {
+  const host = mode === 'lan' ? '0.0.0.0' : '127.0.0.1';
+  if (partySvc && partySvc.status().running) {
+    if (partySvc.status().host === host) return partyStatusPayload();
+    await partyStop();
+  }
+  const svc = createPartyService({ port: PARTY_PORT, host });
+  try {
+    await svc.start();
+  } catch (e) {
+    return {
+      ok: false,
+      running: false,
+      port: PARTY_PORT,
+      error: e && e.code === 'EADDRINUSE' ? `端口 ${PARTY_PORT} 已被占用` : `启动失败：${String((e && e.message) || e)}`,
+    };
+  }
+  partySvc = svc;
+  return partyStatusPayload();
+}
+
+async function partyStop() {
+  partyTunnelStop();
+  if (partySvc) {
+    try { await partySvc.stop(); } catch { /* 停服失败不阻断 */ }
+    partySvc = null;
+  }
+  return partyStatusPayload();
+}
+
+// ---------- 联机听歌 · Cloudflare Quick Tunnel 自动启动(需本机已装 cloudflared) ----------
+function findCloudflared() {
+  const names = process.platform === 'win32' ? ['cloudflared.exe', 'cloudflared'] : ['cloudflared'];
+  const candidates = [];
+  if (process.env.REKG_CLOUDFLARED) candidates.push(process.env.REKG_CLOUDFLARED);
+  if (process.env.CLOUDFLARED) candidates.push(process.env.CLOUDFLARED);
+  // 允许用配置文件指定 cloudflared 路径:开发目录 party-tunnel.json 或 %APPDATA%\REKG\party-tunnel.json
+  try {
+    const cfgPaths = [
+      path.join(__dirname, 'party-tunnel.json'),
+      path.join(__dirname, 'tools', 'party-tunnel.json'),
+    ];
+    if (process.env.APPDATA) cfgPaths.push(path.join(process.env.APPDATA, 'REKG', 'party-tunnel.json'));
+    for (const cfgPath of cfgPaths) {
+      try {
+        if (!fs.existsSync(cfgPath)) continue;
+        const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+        if (cfg && typeof cfg.exePath === 'string' && cfg.exePath.trim()) candidates.push(cfg.exePath.trim());
+      } catch { /* 配置损坏忽略 */ }
+    }
+  } catch { /* ignore */ }
+  // 安装版:electron-builder 的 extraResources 把 tools/cloudflared 放到 resources/cloudflared
+  try {
+    if (process.resourcesPath) candidates.push(path.join(process.resourcesPath, 'cloudflared', names[0]));
+  } catch { /* ignore */ }
+  try {
+    candidates.push(path.join(path.dirname(process.execPath), 'resources', 'cloudflared', names[0]));
+  } catch { /* ignore */ }
+  try {
+    candidates.push(path.join(__dirname, '..', 'cloudflared', names[0]));
+  } catch { /* ignore */ }
+  candidates.push(path.join(__dirname, names[0]));
+  candidates.push(path.join(__dirname, 'tools', 'cloudflared', names[0]));
+  candidates.push(path.join(__dirname, 'tools', names[0]));
+  if (process.platform === 'win32') {
+    candidates.push('C:\\Program Files\\cloudflared\\cloudflared.exe');
+    candidates.push('C:\\Program Files (x86)\\cloudflared\\cloudflared.exe');
+    try {
+      const local = process.env.LOCALAPPDATA;
+      if (local) {
+        candidates.push(path.join(local, 'Microsoft', 'WinGet', 'Links', 'cloudflared.exe'));
+        candidates.push(path.join(local, 'cloudflared', 'cloudflared.exe'));
+      }
+    } catch { /* ignore */ }
+  }
+  for (const p of candidates) {
+    try {
+      if (p && fs.existsSync(p) && fs.statSync(p).isFile()) return p;
+    } catch { /* ignore */ }
+  }
+  try {
+    const dirs = String(process.env.PATH || process.env.Path || '').split(path.delimiter);
+    for (const dir of dirs) {
+      if (!dir) continue;
+      for (const name of names) {
+        const p = path.join(dir, name);
+        try {
+          if (fs.existsSync(p)) return p;
+        } catch { /* ignore */ }
+      }
+    }
+  } catch { /* ignore */ }
+  return '';
+}
+
+function partyTunnelPayload() {
+  return { ok: true, ...partyTunnelState, port: PARTY_PORT };
+}
+
+function partyTunnelStop() {
+  const child = partyTunnelChild;
+  partyTunnelChild = null;
+  partyTunnelState = { running: false, starting: false, url: '', error: '' };
+  if (child) {
+    try { child.kill(); } catch { /* ignore */ }
+  }
+  return partyTunnelPayload();
+}
+
+async function partyTunnelStart() {
+  if (!partySvc || !partySvc.status().running) {
+    return { ...partyTunnelPayload(), ok: false, error: '请先开启联机听歌服务' };
+  }
+  if (partyTunnelChild) return { ...partyTunnelPayload(), ok: !!partyTunnelState.running || partyTunnelState.starting };
+  const exe = findCloudflared();
+  if (!exe) {
+    return {
+      ok: false,
+      running: false,
+      starting: false,
+      url: '',
+      error: '未找到 cloudflared：请先安装 Cloudflare Tunnel 客户端（Windows 可 winget install --id Cloudflare.cloudflared），或设置环境变量 REKG_CLOUDFLARED 指向 cloudflared.exe',
+      port: PARTY_PORT,
+    };
+  }
+  partyTunnelState = { running: false, starting: true, url: '', error: '' };
+  let child;
+  try {
+    child = spawn(exe, ['tunnel', '--url', `http://127.0.0.1:${PARTY_PORT}`], {
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (e) {
+    partyTunnelState = { running: false, starting: false, url: '', error: `无法启动 cloudflared：${String((e && e.message) || e)}` };
+    return { ...partyTunnelPayload(), ok: false };
+  }
+  partyTunnelChild = child;
+  return new Promise((resolve) => {
+    let settled = false;
+    let out = '';
+    let timer = null;
+    const settle = () => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(partyTunnelPayload());
+    };
+    const scan = (buf) => {
+      out = (out + buf.toString('utf8')).slice(-12000);
+      const m = out.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
+      if (m && partyTunnelChild === child && !partyTunnelState.running) {
+        partyTunnelState = { running: true, starting: false, url: m[0].toLowerCase(), error: '' };
+        settle();
+      }
+    };
+    try {
+      child.stdout.on('data', scan);
+      child.stderr.on('data', scan);
+    } catch { /* ignore */ }
+    child.on('error', (e) => {
+      if (partyTunnelChild === child) {
+        partyTunnelChild = null;
+        partyTunnelState = { running: false, starting: false, url: '', error: `cloudflared 启动失败：${String((e && e.message) || e)}` };
+      }
+      settle();
+    });
+    child.on('exit', (code) => {
+      if (partyTunnelChild === child) {
+        partyTunnelChild = null;
+        partyTunnelState = { running: false, starting: false, url: '', error: code ? `cloudflared 已退出（code ${code}）` : 'cloudflared 已退出' };
+      }
+      settle();
+    });
+    timer = setTimeout(() => {
+      if (partyTunnelState.running) return settle();
+      partyTunnelState = { running: false, starting: false, url: '', error: '等待 cloudflared 分配公网地址超时（检查网络或 Cloudflare 是否可达）' };
+      try { partyTunnelChild && partyTunnelChild.kill(); } catch { /* ignore */ }
+      settle();
+    }, 30000);
+  });
+}
+
 const server = http.createServer((req, res) => {
   let url;
   try {
@@ -1526,6 +1739,42 @@ const server = http.createServer((req, res) => {
     if (req.method === 'POST') return weWebStorageWrite(req, res, url);
   }
 
+  // 联机听歌:独立房间服务启停(默认关闭;不开启时不监听 3006)。必须放在只允许 GET/HEAD 的守卫之前
+  if (url.pathname === '/api/party/status') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return sendJson(res, 405, { ok: false, error: 'method not allowed' });
+    return sendJson(res, 200, partyStatusPayload());
+  }
+  if (url.pathname === '/api/party/start' || url.pathname === '/api/party/stop') {
+    if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' });
+    readJsonBody(req, 4096).then(async (body) => {
+      try {
+        const out = url.pathname === '/api/party/start'
+          ? await partyStart(body && body.mode === 'lan' ? 'lan' : 'local')
+          : await partyStop();
+        sendJson(res, 200, out);
+      } catch (e) {
+        sendJson(res, 200, { ok: false, error: String((e && e.message) || e) });
+      }
+    }).catch(() => sendJson(res, 200, { ok: false, error: 'bad request' }));
+    return;
+  }
+  if (url.pathname === '/api/party/tunnel/status') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return sendJson(res, 405, { ok: false, error: 'method not allowed' });
+    return sendJson(res, 200, partyTunnelPayload());
+  }
+  if (url.pathname === '/api/party/tunnel/start' || url.pathname === '/api/party/tunnel/stop') {
+    if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' });
+    (async () => {
+      try {
+        const out = url.pathname.endsWith('/start') ? await partyTunnelStart() : partyTunnelStop();
+        sendJson(res, 200, out);
+      } catch (e) {
+        sendJson(res, 200, { ok: false, running: false, starting: false, url: '', error: String((e && e.message) || e), port: PARTY_PORT });
+      }
+    })();
+    return;
+  }
+
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     return sendJson(res, 405, { ok: false, error: 'method not allowed' });
   }
@@ -1557,6 +1806,14 @@ const server = http.createServer((req, res) => {
   }
   serveStatic(res, p);
 });
+
+// 进程退出时收掉 cloudflared 子进程(避免孤儿隧道占用/残留公网地址)
+const cleanupPartyTunnel = () => {
+  try { if (partyTunnelChild) partyTunnelChild.kill(); } catch { /* ignore */ }
+};
+process.on('exit', cleanupPartyTunnel);
+process.on('SIGINT', () => { cleanupPartyTunnel(); process.exit(0); });
+process.on('SIGTERM', () => { cleanupPartyTunnel(); process.exit(0); });
 
 // 安全:只监听回环地址,不暴露局域网(SECURITY_RULES 规则4)
 server.listen(PORT, '127.0.0.1', () => {

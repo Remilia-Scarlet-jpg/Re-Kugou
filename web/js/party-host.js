@@ -1,0 +1,713 @@
+/**
+ * RE:KG 联机听歌 · 房主端(M2)
+ *
+ * - 创建房间后把主应用切换为「房间队列模式」:保存单人队列/播放模式 → 清空播放器(默认无歌播放)
+ * - 队列权威在 party 服务:任何人可增删/排序/清空/点播;本模块把 room.state 映射到 player
+ * - 待定(pending)曲目由房主端解析:优先命中搜索/歌单缓存里的平台线索,否则三平台搜索(主平台优先)
+ * - 播放元数据 playback.update 广播;自然播完/主应用暂停通过 playback.report 上报
+ * - 代理解析房间页发来的搜索(search.request)与歌单(playlist.request)请求
+ *   (房间页在 :3006,局域网听众本机没有 :3000/:3002/:3004 数据源)
+ */
+import { player } from './player.js';
+import * as api from './api.js';
+import * as netease from './netease.js';
+import * as qq from './qq.js';
+import { searchAcrossPlatforms } from './multi-source.js';
+import { parseLRC, parsePlainLyric } from './lyrics.js';
+
+const META_THROTTLE_MS = 2000;
+const STATE_TIMEOUT_MS = 6000;
+const RESOLVE_FLUSH_MS = 120;
+const MAX_PLAYLIST_ITEMS = 100;
+
+function songHintId(song) {
+  if (!song) return '';
+  if (song.source === 'netease' || song.source === 'qq') return song.id != null ? String(song.id) : '';
+  return song.hash ? String(song.hash) : '';
+}
+
+function hintKey(source, songId) {
+  return `${source}:${songId}`;
+}
+
+function toCanonical(song) {
+  const source = ['kugou', 'netease', 'qq', 'local'].includes(song?.source) ? song.source : 'kugou';
+  return {
+    title: String(song?.name || song?.title || '').slice(0, 120),
+    artists: String(song?.artists || '').slice(0, 120),
+    duration: Math.max(0, Math.min(36000, Math.round(Number(song?.duration) || 0))),
+    cover: (song?.img && /^https?:\/\//i.test(song.img)) ? String(song.img).slice(0, 500) : '',
+    source,
+    songId: songHintId(song) || null,
+  };
+}
+
+const normText = (s) => String(s || '').toLowerCase().replace(/\s+/g, '');
+const normArtist = (s) => normText(String(s || '').split(/[、,，/&]/)[0] || '');
+
+export class PartyHost {
+  constructor() {
+    this.ws = null;
+    this.room = null;
+    this.you = null;
+    this.name = '';
+    this.stream = null;
+    this.peers = new Map();          // memberId -> { pc, pendingIce }
+    this.listeners = new Set();
+    this._pendingState = null;
+    this._stateTimer = null;
+    this._lastMetaAt = 0;
+    this._roomMode = false;
+    this._solo = null;               // 进房前的单人队列/下标/播放模式
+    this._applyingRoom = false;
+    this.resolvedSongs = new Map();  // queueId -> Song(本机解析成功)
+    this.songCache = new Map();      // `${source}:${songId}` -> Song(搜索/歌单缓存)
+    this._resolving = new Set();
+    this._resolveQueue = [];
+    this._resolveTimer = null;
+    this.lyricsCache = new Map();    // `${source}:${songId}` -> { lines, static }
+    this._lyricsKey = null;
+    this.iceServers = [];
+    this._bindPlayer();
+  }
+
+  onChange(fn) {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  _emitChange() {
+    const st = this.getState();
+    for (const fn of this.listeners) {
+      try { fn(st); } catch { /* 订阅者异常忽略 */ }
+    }
+  }
+
+  getState() {
+    return {
+      active: !!(this.room && this.you),
+      connected: !!(this.ws && this.ws.readyState === 1),
+      code: this.room?.code || null,
+      hostId: this.room?.hostId || null,
+      isHost: !!(this.room && this.you && this.room.hostId === this.you.id),
+      members: Array.isArray(this.room?.members) ? this.room.members.map((m) => ({ id: m.id, name: m.name, isHost: m.isHost })) : [],
+      peers: this.peers.size,
+      name: this.name,
+      stream: this.stream ? this.stream.getAudioTracks().length : 0,
+      playing: !!this.room?.playing,
+      currentQueueId: this.room?.currentQueueId || null,
+    };
+  }
+
+  _bindPlayer() {
+    player.on('songchange', ({ song }) => {
+      this._pushPlayback(true);
+      this._reportAutoAdvance(song);
+    });
+    player.on('statechange', (s) => {
+      this._pushPlayback(true);
+      this._reportPlayState(s);
+    });
+    player.on('durationchange', () => this._pushPlayback(true));
+    player.on('timeupdate', () => this._pushPlayback(false));
+  }
+
+  _send(msg) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      this.ws.send(JSON.stringify(msg));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  _connect(url) {
+    return new Promise((resolve, reject) => {
+      let sock;
+      try {
+        sock = new WebSocket(url);
+      } catch (e) {
+        reject(e);
+        return;
+      }
+      this.ws = sock;
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { sock.close(); } catch { /* ignore */ }
+        if (this.ws === sock) this.ws = null;
+        reject(new Error('连接房间服务超时'));
+      }, STATE_TIMEOUT_MS);
+      sock.onopen = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      sock.onerror = () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          if (this.ws === sock) this.ws = null;
+          reject(new Error('无法连接房间服务'));
+        }
+      };
+      sock.onmessage = (ev) => {
+        let msg;
+        try { msg = JSON.parse(ev.data); } catch { return; }
+        this._handleMessage(msg);
+      };
+      sock.onclose = () => {
+        if (this.ws !== sock) return;
+        this.ws = null;
+        this._dropRoom();
+      };
+    });
+  }
+
+  async createRoom({ wsUrl, name }) {
+    if (this.room) this.leave();
+    this.name = String(name || '游客').slice(0, 24);
+    // 必须在用户点击手势内建立抓流(AudioContext 创建/唤醒)
+    this.stream = await player.ensureCapture();
+    this._roomMode = false;
+    try {
+      await this._connect(wsUrl);
+    } catch (e) {
+      this._releaseStream();
+      throw e;
+    }
+    const created = new Promise((resolve, reject) => {
+      this._pendingState = { resolve, reject };
+      this._stateTimer = setTimeout(() => {
+        if (!this._pendingState) return;
+        const p = this._pendingState;
+        this._pendingState = null;
+        p.reject(new Error('创建房间超时'));
+      }, STATE_TIMEOUT_MS);
+    });
+    if (!this._send({ type: 'room.create', name: this.name })) {
+      this._releaseStream();
+      throw new Error('房间服务未连接');
+    }
+    const state = await created;
+    // 进房:保存单人队列与播放模式 → 清空播放器(联机默认无歌播放)
+    this._solo = {
+      songs: player.getQueue().slice(),
+      index: player.index,
+      playMode: player.getPlayMode(),
+    };
+    this._roomMode = true;
+    try { player.setPlayMode('order'); } catch { /* ignore */ }
+    try { player.clear(); } catch { /* ignore */ }
+    this.room = state.room || this.room;
+    this.you = state.you || this.you;
+    this._syncPlayerFromRoom();
+    this._emitChange();
+    return { code: this.room?.code || '' };
+  }
+
+  _handleMessage(msg) {
+    if (!msg || typeof msg.type !== 'string') return;
+    if (msg.type === 'room.state') {
+      this.room = msg.room || null;
+      this.you = msg.you || null;
+      if (Array.isArray(msg.room?.iceServers)) this.iceServers = msg.room.iceServers;
+      if (this._pendingState) {
+        clearTimeout(this._stateTimer);
+        const p = this._pendingState;
+        this._pendingState = null;
+        p.resolve(msg);
+      }
+      this._syncPeers();
+      if (this._roomMode) {
+        this._scheduleResolve();
+        this._syncPlayerFromRoom();
+        this._ensureLyricsForCurrent();
+        this._pushPlayback(true);
+      }
+      this._emitChange();
+      return;
+    }
+    if (msg.type === 'playback.seek') {
+      // 任意成员发起 seek → 服务端广播 → 房主执行
+      if (this._roomMode && player.getCurrent()) {
+        try { player.seek(Number(msg.position) || 0); } catch { /* ignore */ }
+      }
+      return;
+    }
+    if (msg.type === 'signal') {
+      this._handleSignal(msg);
+      return;
+    }
+    if (msg.type === 'search.request') {
+      this._handleSearchRequest(msg);
+      return;
+    }
+    if (msg.type === 'playlist.request') {
+      this._handlePlaylistRequest(msg);
+      return;
+    }
+    if (msg.type === 'error') {
+      if (this._pendingState) {
+        clearTimeout(this._stateTimer);
+        const p = this._pendingState;
+        this._pendingState = null;
+        p.reject(new Error(msg.message || '房间错误'));
+      }
+    }
+  }
+
+  // ---------- 房间队列 → 播放器 ----------
+
+  _syncPlayerFromRoom() {
+    if (!this._roomMode || !this.room) return;
+    const items = Array.isArray(this.room.queue?.items) ? this.room.queue.items : [];
+    const list = [];
+    for (const it of items) {
+      if (it.status !== 'ready') continue;
+      const song = this.resolvedSongs.get(it.queueId);
+      if (!song) continue;
+      list.push({ ...song, _rqid: it.queueId });
+    }
+    const curId = this.room.currentQueueId;
+    const idx = curId ? list.findIndex((s) => s._rqid === curId) : -1;
+    this._applyingRoom = true;
+    try {
+      player.syncRoomQueue(list, idx, !!this.room.playing);
+    } catch { /* ignore */ } finally {
+      this._applyingRoom = false;
+    }
+  }
+
+  _scheduleResolve() {
+    if (!this.room) return;
+    const items = Array.isArray(this.room.queue?.items) ? this.room.queue.items : [];
+    for (const it of items) {
+      if (it.status !== 'pending' || this._resolving.has(it.queueId)) continue;
+      this._resolving.add(it.queueId);
+      this._resolveOne(it).catch(() => this._markResolved(it.queueId, false, null, '解析失败'));
+    }
+  }
+
+  async _resolveOne(item) {
+    const c = item.canonical || {};
+    const cached = (c.source && c.songId)
+      ? this.songCache.get(hintKey(c.source, c.songId))
+      : null;
+    if (cached) {
+      this.resolvedSongs.set(item.queueId, cached);
+      this._markResolved(item.queueId, true, cached);
+      return;
+    }
+    const query = `${c.title || ''} ${c.artists || ''}`.trim();
+    if (!query) {
+      this._markResolved(item.queueId, false, null, '缺少曲目信息');
+      return;
+    }
+    let res = null;
+    try { res = await searchAcrossPlatforms(query); } catch { /* 搜索失败按未找到处理 */ }
+    const cands = (res && res.songs) || [];
+    if (!cands.length) {
+      this._markResolved(item.queueId, false, null, '未找到匹配曲目');
+      return;
+    }
+    const nt = normText(c.title);
+    const na = normArtist(c.artists);
+    const best = cands.find((s) => normText(s.name) === nt && (!na || normArtist(s.artists) === na))
+      || cands.find((s) => normText(s.name) === nt)
+      || cands.find((s) => na && normArtist(s.artists) === na)
+      || cands[0];
+    if (c.duration && best.duration && normText(best.name) !== nt
+      && Math.abs(Number(best.duration) - Number(c.duration)) > 15) {
+      this._markResolved(item.queueId, false, null, '没有匹配的可用版本');
+      return;
+    }
+    const sid = songHintId(best);
+    const key = hintKey(best.source || 'kugou', sid);
+    if (sid) this.songCache.set(key, best);
+    this.resolvedSongs.set(item.queueId, best);
+    this._markResolved(item.queueId, true, best);
+  }
+
+  _markResolved(queueId, ok, song, reason) {
+    this._resolveQueue.push(ok
+      ? { queueId, status: 'ready', source: song?.source || 'kugou', songId: songHintId(song) || null }
+      : { queueId, status: 'failed', reason: reason || '解析失败' });
+    if (this._resolveTimer) return;
+    this._resolveTimer = setTimeout(() => {
+      this._resolveTimer = null;
+      const items = this._resolveQueue.splice(0);
+      if (items.length) this._send({ type: 'queue.resolve', items });
+    }, RESOLVE_FLUSH_MS);
+  }
+
+  _reportAutoAdvance(song) {
+    if (!this._roomMode || this._applyingRoom || !this.room) return;
+    if (song && song._rqid && song._rqid !== this.room.currentQueueId) {
+      // 自然播完 / 主应用里切歌:把真实当前曲报给房间
+      this._send({ type: 'playback.report', queueId: song._rqid, playing: true });
+    }
+  }
+
+  _reportPlayState(s) {
+    if (!this._roomMode || this._applyingRoom || !this.room) return;
+    const cur = player.getCurrent();
+    if (!cur || !cur._rqid) return;
+    if (s === 'playing' && !this.room.playing) this._send({ type: 'playback.report', playing: true });
+    else if (s === 'paused' && this.room.playing) this._send({ type: 'playback.report', playing: false });
+  }
+
+  _pushPlayback(immediate) {
+    if (!this._roomMode) return;
+    if (!this.room || !this.you || this.room.hostId !== this.you.id) return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const now = Date.now();
+    if (!immediate && now - this._lastMetaAt < META_THROTTLE_MS) return;
+    const song = player.getCurrent();
+    if (!song) return;
+    this._lastMetaAt = now;
+    let cover = song.img || song.cover || '';
+    if (cover && !/^https?:\/\//i.test(cover)) cover = '';
+    const duration = Math.round(Number(player.audio.duration) || Number(song.duration) || 0);
+    const position = Math.round(Number(player.audio.currentTime) || 0);
+    this._send({
+      type: 'playback.update',
+      playback: {
+        title: String(song.name || '').slice(0, 120),
+        artists: String(song.artists || '').slice(0, 120),
+        cover: cover.slice(0, 500),
+        duration,
+        position,
+        playing: !player.audio.paused && !!player.audio.src,
+        source: song.source || '',
+      },
+    });
+  }
+
+  // ---------- 代理解析:搜索 / 歌单 ----------
+
+  _handleSearchRequest(msg) {
+    const query = String(msg.query || '').slice(0, 100);
+    const requestId = msg.requestId || null;
+    const to = msg.from;
+    searchAcrossPlatforms(query).then((res) => {
+      const items = [];
+      for (const s of (res?.songs || []).slice(0, 20)) {
+        const canon = toCanonical(s);
+        if (!canon.title) continue;
+        if (canon.source && canon.songId) this.songCache.set(hintKey(canon.source, canon.songId), s);
+        items.push(canon);
+      }
+      this._send({ type: 'search.result', to, requestId, items });
+    }).catch(() => {
+      this._send({ type: 'search.result', to, requestId, items: [] });
+    });
+  }
+
+  async _handlePlaylistRequest(msg) {
+    const requestId = msg.requestId || null;
+    const to = msg.from;
+    const url = String(msg.url || '').trim();
+    const failRes = (error) => this._send({
+      type: 'playlist.result', to, requestId, name: '', total: 0, truncated: false, error, items: [],
+    });
+    try {
+      const parsed = api.parsePlaylistInput(url);
+      if (!parsed) return failRes('无法识别歌单链接');
+      let songs = [];
+      let name = '';
+      let total = 0;
+      if (parsed.neteaseId || parsed.neteaseUrl) {
+        const r = await api.getNeteasePlaylist(parsed);
+        if (r?.error) return failRes(r.error);
+        songs = r.songs || [];
+        name = r.name || '';
+        total = Number(r.trackCount) || songs.length;
+      } else if (parsed.qqId) {
+        const r = await api.getQqPlaylist(parsed);
+        if (r?.error) return failRes(r.error);
+        songs = r.songs || [];
+        name = r.name || '';
+        total = Number(r.trackCount) || songs.length;
+      } else if (parsed.qqUrl) {
+        return failRes('QQ 音乐短链请用 App 内的「分享 → 复制链接」');
+      } else {
+        const r = await api.getPlaylistSongs(parsed.id || '', parsed.url || '');
+        if (r?.error) return failRes(r.error);
+        songs = r.songs || [];
+        name = r.name || '';
+        total = songs.length;
+      }
+      const items = [];
+      for (const s of songs.slice(0, MAX_PLAYLIST_ITEMS)) {
+        const canon = toCanonical(s);
+        if (!canon.title) continue;
+        if (canon.source && canon.songId) this.songCache.set(hintKey(canon.source, canon.songId), s);
+        items.push(canon);
+      }
+      this._send({
+        type: 'playlist.result',
+        to,
+        requestId,
+        name,
+        total: total || songs.length,
+        truncated: songs.length > MAX_PLAYLIST_ITEMS,
+        error: '',
+        items,
+      });
+    } catch (e) {
+      failRes(String(e?.message || '歌单解析失败'));
+    }
+    return undefined;
+  }
+
+  // ---------- 歌词广播(M3) ----------
+
+  _ensureLyricsForCurrent() {
+    if (!this._roomMode || !this.room) return;
+    const qid = this.room.currentQueueId;
+    if (!qid) {
+      this._lyricsKey = null;
+      return;
+    }
+    if (this._lyricsKey === qid) return;
+    const song = this.resolvedSongs.get(qid);
+    if (!song) return; // 等解析完成后的 room.state 再触发
+    this._lyricsKey = qid;
+    const key = hintKey(song.source || 'kugou', songHintId(song) || qid);
+    if (this.lyricsCache.has(key)) {
+      this._sendLyrics(qid, this.lyricsCache.get(key));
+      return;
+    }
+    this._loadLyricFor(song).then((data) => {
+      if (this.lyricsCache.size >= 40) {
+        const first = this.lyricsCache.keys().next().value;
+        this.lyricsCache.delete(first);
+      }
+      this.lyricsCache.set(key, data);
+      if (this.room && this.room.currentQueueId === qid) this._sendLyrics(qid, data);
+    }).catch(() => {
+      if (this.room && this.room.currentQueueId === qid) this._sendLyrics(qid, { static: false, lines: [] });
+    });
+  }
+
+  async _loadLyricFor(song) {
+    let lyric = '';
+    if (song.source === 'netease' && song.id != null) {
+      const r = await netease.getNeteaseLyric(song.id);
+      lyric = r.lyric ? (r.tlyric ? `${r.lyric}\n${r.tlyric}` : r.lyric) : '';
+    } else if (song.source === 'qq' && song.id != null) {
+      const r = await qq.getQqLyric(song.id);
+      lyric = r.lyric ? (r.trans ? `${r.lyric}\n${r.trans}` : r.lyric) : '';
+    } else {
+      const meta = await api.searchLyric(song);
+      if (meta) lyric = await api.getLyric(meta.id, meta.accesskey);
+    }
+    let lines = parseLRC(lyric);
+    let isStatic = false;
+    if (!lines.length) {
+      const plain = parsePlainLyric(lyric);
+      if (plain.length) {
+        lines = plain;
+        isStatic = true;
+      }
+    }
+    const name = String(song.name || '');
+    const artists = String(song.artists || '');
+    lines = lines.filter((l) => {
+      const t = String(l.text || '');
+      return !(t === name || t === `${name} - ${artists}` || t === `${artists} - ${name}`);
+    });
+    return { lines, static: isStatic };
+  }
+
+  _sendLyrics(queueId, data) {
+    const lines = (Array.isArray(data?.lines) ? data.lines : []).slice(0, 400).map((l) => {
+      const out = {
+        time: typeof l.time === 'number' && Number.isFinite(l.time) ? l.time : null,
+        text: String(l.text || '').slice(0, 500),
+      };
+      if (l.trans) out.trans = String(l.trans).slice(0, 500);
+      return out;
+    }).filter((l) => l.text);
+    this._send({ type: 'lyrics.update', queueId, static: !!data?.static, lines });
+  }
+
+  // ---------- WebRTC 推流 ----------
+
+  _syncPeers() {
+    if (!this.room || !this.you || this.room.hostId !== this.you.id) {
+      this._closeAllPeers();
+      return;
+    }
+    const alive = new Set(this.room.members.map((m) => m.id));
+    for (const id of [...this.peers.keys()]) {
+      if (!alive.has(id)) this._closePeer(id);
+    }
+    for (const m of this.room.members) {
+      if (m.id !== this.you.id && !this.peers.has(m.id)) this._makeOffer(m.id);
+    }
+  }
+
+  async _makeOffer(memberId) {
+    if (this.peers.has(memberId)) return;
+    let pc;
+    try {
+      pc = new RTCPeerConnection({ iceServers: this.iceServers || [] });
+    } catch {
+      return;
+    }
+    const peer = { pc, pendingIce: [], restarts: 0, restartTimer: null };
+    this.peers.set(memberId, peer);
+    pc.onicecandidate = (ev) => {
+      if (!ev.candidate) return;
+      const cand = ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate;
+      this._send({ type: 'signal', to: memberId, data: { kind: 'ice', candidate: cand } });
+    };
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'failed') {
+        if (peer.restarts < 3) {
+          peer.restarts += 1;
+          clearTimeout(peer.restartTimer);
+          peer.restartTimer = setTimeout(() => { this._renegotiate(memberId).catch(() => {}); }, 600);
+        }
+      } else if (pc.connectionState === 'connected') {
+        peer.restarts = 0;
+      } else if (pc.connectionState === 'closed') {
+        this._closePeer(memberId);
+      }
+      this._emitChange();
+    };
+    try {
+      const tracks = this.stream ? this.stream.getAudioTracks() : [];
+      for (const track of tracks) pc.addTrack(track, this.stream);
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      this._send({ type: 'signal', to: memberId, data: { kind: 'offer', sdp: pc.localDescription?.sdp || offer.sdp } });
+    } catch {
+      this._closePeer(memberId);
+    }
+    this._emitChange();
+  }
+
+  async _renegotiate(memberId) {
+    const peer = this.peers.get(memberId);
+    if (!peer) return;
+    try {
+      if (typeof peer.pc.restartIce === 'function') peer.pc.restartIce();
+      const offer = await peer.pc.createOffer({ iceRestart: true });
+      await peer.pc.setLocalDescription(offer);
+      this._send({ type: 'signal', to: memberId, data: { kind: 'offer', sdp: peer.pc.localDescription?.sdp || offer.sdp } });
+    } catch { /* ignore */ }
+  }
+
+  _handleSignal(msg) {
+    const peer = this.peers.get(msg.from);
+    if (!peer) return;
+    const data = msg.data || {};
+    if (data.kind === 'answer' && data.sdp) {
+      peer.pc.setRemoteDescription({ type: 'answer', sdp: data.sdp }).then(() => {
+        for (const c of peer.pendingIce.splice(0)) peer.pc.addIceCandidate(c).catch(() => {});
+      }).catch(() => {});
+      return;
+    }
+    if (data.kind === 'ice' && data.candidate) {
+      if (peer.pc.remoteDescription) peer.pc.addIceCandidate(data.candidate).catch(() => {});
+      else peer.pendingIce.push(data.candidate);
+    }
+  }
+
+  _closePeer(id) {
+    const peer = this.peers.get(id);
+    if (!peer) return;
+    this.peers.delete(id);
+    try {
+      clearTimeout(peer.restartTimer);
+      peer.pc.onconnectionstatechange = null;
+      peer.pc.onicecandidate = null;
+      peer.pc.close();
+    } catch { /* ignore */ }
+    this._emitChange();
+  }
+
+  _closeAllPeers() {
+    let had = 0;
+    for (const id of [...this.peers.keys()]) {
+      const peer = this.peers.get(id);
+      this.peers.delete(id);
+      had += 1;
+      try { clearTimeout(peer.restartTimer); peer.pc.close(); } catch { /* ignore */ }
+    }
+    if (had) this._emitChange();
+  }
+
+  _releaseStream() {
+    try { player.releaseCapture(); } catch { /* ignore */ }
+    this.stream = null;
+  }
+
+  _resetRoomState() {
+    if (this._resolveTimer) {
+      clearTimeout(this._resolveTimer);
+      this._resolveTimer = null;
+    }
+    this._resolveQueue = [];
+    this._resolving.clear();
+    this.resolvedSongs.clear();
+    this.songCache.clear();
+    this.lyricsCache.clear();
+    this._lyricsKey = null;
+    if (this._pendingState) {
+      clearTimeout(this._stateTimer);
+      const p = this._pendingState;
+      this._pendingState = null;
+      p.reject(new Error('已取消'));
+    }
+    const wasRoom = this._roomMode || !!this._solo;
+    this._roomMode = false;
+    // 只在真的进过房间时动播放器:建房失败/连接失败不能清掉单人队列
+    if (wasRoom) {
+      try { player.clear(); } catch { /* ignore */ }
+      if (this._solo) {
+        try { player.setPlayMode(this._solo.playMode || 'order'); } catch { /* ignore */ }
+        try { player.restoreQueue(this._solo.songs || [], this._solo.index); } catch { /* ignore */ }
+      }
+    }
+    this._solo = null;
+    this.room = null;
+    this.you = null;
+    this._lastMetaAt = 0;
+    this._releaseStream();
+  }
+
+  /** 主动离开房间(结束推流) */
+  leave() {
+    if (this._pendingState) {
+      clearTimeout(this._stateTimer);
+      const p = this._pendingState;
+      this._pendingState = null;
+      p.reject(new Error('已取消'));
+    }
+    this._send({ type: 'room.leave' });
+    const sock = this.ws;
+    this.ws = null;
+    if (sock) {
+      sock.onclose = null;
+      try { sock.close(); } catch { /* ignore */ }
+    }
+    this._closeAllPeers();
+    this._resetRoomState();
+    this._emitChange();
+  }
+
+  _dropRoom() {
+    this._closeAllPeers();
+    this._resetRoomState();
+    this._emitChange();
+  }
+}
+
+export const partyHost = new PartyHost();

@@ -8,6 +8,8 @@
 import { player } from './player.js';
 import { getQueueLimit, setQueueLimit, QUEUE_LIMIT_MIN, QUEUE_LIMIT_MAX, QUEUE_LIMIT_DEFAULT } from './queue-limit.js';
 import { fetchUpdateInfo } from './update.js';
+import { getUserDetail } from './api.js';
+import { partyHost } from './party-host.js';
 import {
   ACTIONS, getBindings, setBinding, resetBindings, comboLabel,
   beginCapture, onChange, initKeybindings, actionName,
@@ -196,6 +198,7 @@ export function refreshSettings() {
   refreshCacheInfo();
   checkUpdate({ auto: true });
   renderKeyRows(); // 键位可能被上次会话/外部改动过,进页面按内存真值重绘
+  refreshPartyState({ autoStart: true });
 }
 
 // ---------- 检查更新 ----------
@@ -315,6 +318,414 @@ function saveQueueLimit() {
   applyQueueLimit(limit, limit === Math.floor(n) ? '队列上限已保存' : '已按范围自动调整并保存');
 }
 
+// ---------- 联机听歌 · 独立房间服务(默认关闭,开启才监听 3006) ----------
+const PARTY_KEY = 'vmp.party.v1';
+const PARTY_PORT = 3006;
+let partyHostBound = false;
+let tunnelState = { ok: true, running: false, starting: false, url: '', error: '' };
+let tunnelBusy = false;
+
+function normalizePartyPublicUrl(raw) {
+  try {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    const u = new URL(s);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return '';
+    return `${u.protocol}//${u.host}`;
+  } catch {
+    return '';
+  }
+}
+
+function readPartyPrefs() {
+  try {
+    const s = JSON.parse(localStorage.getItem(PARTY_KEY) || 'null');
+    return {
+      enabled: !!(s && s.enabled),
+      mode: s && s.mode === 'lan' ? 'lan' : 'local',
+      publicUrl: s ? normalizePartyPublicUrl(s.publicUrl) : '',
+      autoTunnel: !!(s && s.autoTunnel),
+    };
+  } catch {
+    return { enabled: false, mode: 'local', publicUrl: '', autoTunnel: false };
+  }
+}
+
+function writePartyPrefs(prefs) {
+  try { localStorage.setItem(PARTY_KEY, JSON.stringify(prefs)); } catch { /* 忽略配额错误 */ }
+}
+
+async function partyApi(action, body) {
+  const res = await fetch(`/api/party/${action}`, body
+    ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), cache: 'no-store' }
+    : { cache: 'no-store' });
+  const data = await res.json().catch(() => null);
+  if (!data) throw new Error('服务返回为空');
+  return data;
+}
+
+function renderPartyState(prefs, st) {
+  const publicUrl = prefs.publicUrl ?? readPartyPrefs().publicUrl;
+  const autoTunnel = prefs.autoTunnel ?? readPartyPrefs().autoTunnel;
+  if (el.partyEnabled) el.partyEnabled.checked = !!prefs.enabled;
+  if (el.partyMode) el.partyMode.value = prefs.mode;
+  if (el.partyPublic && document.activeElement !== el.partyPublic) el.partyPublic.value = publicUrl || '';
+  if (el.partyTunnelAuto) el.partyTunnelAuto.checked = !!autoTunnel;
+  const running = !!(st && st.running);
+  if (el.partyState) {
+    if (running) {
+      const urls = [st.url, ...(Array.isArray(st.lanUrls) ? st.lanUrls : [])].filter(Boolean);
+      el.partyState.textContent = `运行中 · ${[...new Set(urls)].join('　')}`;
+    } else if (prefs.enabled) {
+      el.partyState.textContent = '已开启但服务未运行（端口可能被占用），可关闭后重试';
+    } else {
+      el.partyState.textContent = '未开启（关闭时不监听端口）';
+    }
+  }
+  if (el.partyOpen) el.partyOpen.disabled = !(running || !!publicUrl);
+  window.__APP_PARTY = { enabled: !!prefs.enabled, mode: prefs.mode, running, status: st || null, publicUrl: publicUrl || '', autoTunnel: !!autoTunnel };
+  updatePartyHostUi();
+  renderTunnelUi();
+}
+
+async function refreshPartyState({ autoStart = false } = {}) {
+  const prefs = readPartyPrefs();
+  let st = null;
+  try { st = await partyApi('status'); } catch { renderPartyState(prefs, null); return null; }
+  if (prefs.enabled && !st.running && autoStart) {
+    try { st = await partyApi('start', { mode: prefs.mode }); } catch { /* 状态行会显示未运行 */ }
+  }
+  renderPartyState(prefs, st);
+  await fetchTunnelStatus();
+  maybeAutoTunnel();
+  return st;
+}
+
+async function onPartyToggle() {
+  const enabled = !!el.partyEnabled?.checked;
+  const mode = el.partyMode?.value === 'lan' ? 'lan' : 'local';
+  const prefs = { ...readPartyPrefs(), enabled, mode };
+  writePartyPrefs(prefs);
+  try {
+    if (!enabled && partyHost.getState().active) partyHost.leave();
+    const st = await partyApi(enabled ? 'start' : 'stop', enabled ? { mode } : {});
+    if (!st.ok) {
+      if (enabled) {
+        writePartyPrefs({ ...prefs, enabled: false });
+        renderPartyState({ ...prefs, enabled: false }, st);
+      } else {
+        renderPartyState(prefs, null);
+      }
+      toastFn(`${enabled ? '启动' : '关闭'}联机听歌服务失败：${st.error || '未知错误'}`, true);
+      return;
+    }
+    renderPartyState(prefs, st);
+    await fetchTunnelStatus();
+    if (enabled) maybeAutoTunnel();
+    if (enabled) toastFn(mode === 'lan' ? '联机听歌已开启（局域网可加入）' : '联机听歌已开启（仅本机）');
+    else toastFn('联机听歌已关闭');
+  } catch {
+    renderPartyState(readPartyPrefs(), null);
+    toastFn('本地服务无响应', true);
+  }
+}
+
+async function onPartyModeChange() {
+  const mode = el.partyMode?.value === 'lan' ? 'lan' : 'local';
+  const prefs = readPartyPrefs();
+  writePartyPrefs({ ...prefs, mode });
+  if (!prefs.enabled) {
+    renderPartyState({ ...prefs, enabled: false, mode }, null);
+    return;
+  }
+  if (partyHost.getState().active) partyHost.leave(); // 服务重启会断流,先收尾旧房间
+  try {
+    const st = await partyApi('start', { mode }); // 运行中切模式由服务端重启
+    if (!st.ok) {
+      toastFn(`切换监听模式失败：${st.error || '未知错误'}`, true);
+      await refreshPartyState(); // 服务可能已停;把开关/状态行拉回真值
+      return;
+    }
+    renderPartyState({ ...prefs, enabled: true, mode }, st);
+    await fetchTunnelStatus();
+    maybeAutoTunnel();
+    toastFn(mode === 'lan' ? '已改为局域网监听（同网段可加入）' : '已改回仅本机监听');
+  } catch {
+    toastFn('本地服务无响应', true);
+  }
+}
+
+function onPartyPublicChange() {
+  if (!el.partyPublic) return;
+  const raw = el.partyPublic.value.trim();
+  const prefs = readPartyPrefs();
+  if (!raw) {
+    const next = { ...prefs, publicUrl: '' };
+    writePartyPrefs(next);
+    renderPartyState(next, window.__APP_PARTY?.status || null);
+    toastFn('已清除公网地址');
+    return;
+  }
+  const url = normalizePartyPublicUrl(raw);
+  if (!url) {
+    el.partyPublic.value = prefs.publicUrl || '';
+    toastFn('公网地址无效：请填 http(s)://域名（可带端口）', true);
+    return;
+  }
+  const next = { ...prefs, publicUrl: url };
+  writePartyPrefs(next);
+  el.partyPublic.value = url;
+  renderPartyState(next, window.__APP_PARTY?.status || null);
+  toastFn(`公网地址已保存：${url}`);
+}
+
+// ---------- 联机听歌 · 自动公网隧道(Cloudflare Quick Tunnel) ----------
+function partyPublicBase() {
+  const prefs = readPartyPrefs();
+  if (prefs.publicUrl) return prefs.publicUrl;
+  if (tunnelState && tunnelState.running && tunnelState.url) return tunnelState.url;
+  return '';
+}
+
+async function fetchTunnelStatus() {
+  try {
+    const res = await fetch('/api/party/tunnel/status', { cache: 'no-store' });
+    tunnelState = await res.json();
+  } catch {
+    tunnelState = { ok: false, running: false, starting: false, url: '', error: '本地服务无响应' };
+  }
+  renderTunnelUi();
+  return tunnelState;
+}
+
+function renderTunnelUi() {
+  const busy = tunnelBusy || !!tunnelState.starting;
+  if (el.partyTunnelState) {
+    if (busy) el.partyTunnelState.textContent = '隧道：正在启动…（首次通常 5–20 秒）';
+    else if (tunnelState.running && tunnelState.url) el.partyTunnelState.textContent = `隧道运行中 · ${tunnelState.url}`;
+    else if (tunnelState.error) el.partyTunnelState.textContent = `隧道：${tunnelState.error}`;
+    else el.partyTunnelState.textContent = '隧道：未启动（需要本机已安装 cloudflared）';
+  }
+  const runningLocal = !!(window.__APP_PARTY && window.__APP_PARTY.running);
+  if (el.partyTunnelStart) el.partyTunnelStart.disabled = busy || !!tunnelState.running || !runningLocal;
+  if (el.partyTunnelStop) el.partyTunnelStop.hidden = !(tunnelState.running || tunnelState.starting);
+  window.__APP_PARTY_TUNNEL = tunnelState;
+}
+
+async function startPartyTunnel(auto = false) {
+  if (!(window.__APP_PARTY && window.__APP_PARTY.running)) {
+    if (!auto) toastFn('请先开启联机听歌服务', true);
+    return;
+  }
+  if (tunnelBusy || tunnelState.running || tunnelState.starting) return;
+  tunnelBusy = true;
+  tunnelState = { ...tunnelState, starting: true, error: '' };
+  renderTunnelUi();
+  try {
+    const res = await fetch('/api/party/tunnel/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    const data = await res.json();
+    tunnelState = data;
+    if (!data.running) toastFn(`隧道启动失败：${data.error || '未知错误'}`, true);
+    else toastFn(`隧道已启动：${data.url}`);
+  } catch {
+    tunnelState = { ok: false, running: false, starting: false, url: '', error: '本地服务无响应' };
+    if (!auto) toastFn('隧道启动失败：本地服务无响应', true);
+  }
+  tunnelBusy = false;
+  renderTunnelUi();
+}
+
+async function stopPartyTunnel() {
+  try {
+    await fetch('/api/party/tunnel/stop', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+  } catch { /* ignore */ }
+  await fetchTunnelStatus();
+}
+
+function maybeAutoTunnel() {
+  const prefs = readPartyPrefs();
+  if (!prefs.enabled || !prefs.autoTunnel) return;
+  if (prefs.publicUrl) return; // 手动公网地址优先,不自动开隧道
+  if (!(window.__APP_PARTY && window.__APP_PARTY.running)) return;
+  if (tunnelBusy || tunnelState.running || tunnelState.starting) return;
+  startPartyTunnel(true);
+}
+
+function onPartyAutoTunnelChange() {
+  const prefs = readPartyPrefs();
+  const next = { ...prefs, autoTunnel: !!(el.partyTunnelAuto && el.partyTunnelAuto.checked) };
+  writePartyPrefs(next);
+  renderPartyState(next, window.__APP_PARTY?.status || null);
+  if (next.autoTunnel) maybeAutoTunnel();
+  else if (tunnelState.running || tunnelState.starting) stopPartyTunnel();
+}
+
+function readJsonStorage(key) {
+  try { return JSON.parse(localStorage.getItem(key) || 'null'); } catch { return null; }
+}
+
+/** 昵称:复用已登录账号的昵称(按主平台优先),未登录 → 游客 */
+async function partyAccountName() {
+  let primary = '';
+  try { primary = localStorage.getItem('vmp.source.primary.v1') || ''; } catch { /* ignore */ }
+  const order = primary === 'qq'
+    ? ['qq', 'netease', 'kugou']
+    : primary === 'netease' ? ['netease', 'qq', 'kugou'] : ['kugou', 'netease', 'qq'];
+  for (const p of order) {
+    if (p === 'netease') {
+      const s = readJsonStorage('vmp.login.netease.v1');
+      if (s && (s.userId || s.nickname)) return String(s.nickname || '网易云用户').slice(0, 24);
+    } else if (p === 'qq') {
+      const s = readJsonStorage('vmp.login.qq.v1');
+      if (s && (s.uin || s.nickname)) return String(s.nickname || 'QQ 用户').slice(0, 24);
+    } else {
+      const s = readJsonStorage('vmp.login.v1');
+      if (s && s.token) {
+        try {
+          const info = await getUserDetail();
+          const n = info && (info.nickname || info.username || info.nick_name);
+          if (n) return String(n).slice(0, 24);
+        } catch { /* 上游失败给默认名 */ }
+        return '酷狗用户';
+      }
+    }
+  }
+  return '游客';
+}
+
+async function openPartyPage() {
+  const st = window.__APP_PARTY && window.__APP_PARTY.status;
+  const prefs = readPartyPrefs();
+  const publicBase = partyPublicBase();
+  if (!publicBase && (!st || !st.running)) {
+    toastFn('请先开启联机听歌服务，或在设置里填写公网地址', true);
+    return;
+  }
+  const lanUrls = Array.isArray(st?.lanUrls) ? st.lanUrls.filter(Boolean) : [];
+  const base = publicBase || lanUrls[0] || st?.url || `http://127.0.0.1:${PARTY_PORT}/`;
+  let url;
+  try {
+    url = new URL(base);
+    const hs = partyHost.getState();
+    const baseName = await partyAccountName();
+    url.searchParams.set('name', hs.active ? `${baseName}（房间页）` : baseName);
+    if (hs.active && hs.code) url.searchParams.set('code', hs.code);
+  } catch {
+    toastFn('房间地址无效', true);
+    return;
+  }
+  const shell = window.vmpShell || {};
+  if (typeof shell.openPartyWindow === 'function') {
+    const r = await shell.openPartyWindow(url.toString());
+    if (!r || !r.ok) toastFn(`打开房间页失败：${(r && r.error) || '未知错误'}`, true);
+    return;
+  }
+  // 旧壳没有 openPartyWindow 时才退回系统浏览器;浏览器版继续 window.open
+  if (typeof shell.openExternal === 'function') {
+    const r = await shell.openExternal(url.toString());
+    if (!r || !r.ok) toastFn(`打开房间页失败：${(r && r.error) || '未知错误'}`, true);
+    return;
+  }
+  window.open(url.toString(), '_blank', 'noopener');
+}
+
+// ---------- 联机听歌 · 房主端(M1:创建房间 + WebRTC 推流 + 邀请链接) ----------
+function partyServiceWsUrl() {
+  const prefs = readPartyPrefs();
+  if (prefs.publicUrl) {
+    try {
+      const u = new URL(prefs.publicUrl);
+      return `${u.protocol === 'https:' ? 'wss' : 'ws'}://${u.host}/ws`;
+    } catch { /* 回退本机 */ }
+  }
+  const port = window.__APP_PARTY?.status?.port || PARTY_PORT;
+  return `ws://127.0.0.1:${port}/ws`;
+}
+
+function partyInviteUrl() {
+  const st = window.__APP_PARTY?.status;
+  const code = partyHost.getState().code;
+  if (!code) return '';
+  const lanUrls = Array.isArray(st?.lanUrls) ? st.lanUrls.filter(Boolean) : [];
+  const base = partyPublicBase() || lanUrls[0] || st?.url || `http://127.0.0.1:${PARTY_PORT}/`;
+  try {
+    const url = new URL(base);
+    url.search = '';
+    url.searchParams.set('code', code);
+    return url.toString();
+  } catch {
+    return '';
+  }
+}
+
+function updatePartyHostUi() {
+  const hs = partyHost.getState();
+  if (el.partyRoom) {
+    el.partyRoom.textContent = hs.active
+      ? `房间 ${hs.code} · ${hs.members.length} 人 · ${hs.peers} 路音频已连接`
+      : '未创建房间';
+  }
+  const hostingReady = !!((window.__APP_PARTY && window.__APP_PARTY.running) || readPartyPrefs().publicUrl);
+  if (el.partyHostStart) el.partyHostStart.disabled = !hostingReady || hs.active;
+  if (el.partyHostStop) el.partyHostStop.hidden = !hs.active;
+  if (el.partyCopyInvite) el.partyCopyInvite.disabled = !(hs.active && hs.code);
+  window.__APP_PARTY_HOST = { active: hs.active, code: hs.code, peers: hs.peers, hostId: hs.hostId, isHost: hs.isHost };
+  return hs;
+}
+
+async function startPartyHost() {
+  if (!((window.__APP_PARTY && window.__APP_PARTY.running) || readPartyPrefs().publicUrl)) {
+    toastFn('请先开启联机听歌服务，或在设置里填写公网地址', true);
+    return;
+  }
+  if (partyHost.getState().active) {
+    toastFn('已经在房间里了');
+    return;
+  }
+  if (el.partyHostStart) el.partyHostStart.disabled = true; // 防连点重复建房
+  // 必须在用户点击手势内先建/唤醒 AudioContext(后面查昵称可能 await 网络)
+  try { await player.ensureCapture(); } catch { /* 抓流不可用会在下面建房时暴露 */ }
+  const name = await partyAccountName();
+  try {
+    const info = await partyHost.createRoom({ wsUrl: partyServiceWsUrl(), name });
+    toastFn(`房间已创建：${info.code}（用邀请链接让听众加入）`);
+  } catch (e) {
+    toastFn(`创建房间失败：${e && e.message ? e.message : e}`, true);
+  }
+  updatePartyHostUi();
+}
+
+function stopPartyHost() {
+  if (!partyHost.getState().active) return;
+  partyHost.leave();
+  toastFn('房间已结束');
+  updatePartyHostUi();
+}
+
+async function copyPartyInvite() {
+  const url = partyInviteUrl();
+  if (!url) {
+    toastFn('请先创建房间', true);
+    return;
+  }
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(url);
+      toastFn('邀请链接已复制');
+      return;
+    }
+  } catch { /* 落到 prompt */ }
+  window.prompt('复制邀请链接发给朋友：', url);
+}
+
 /** 初始化设置页(ui.js 的 initUI 调用一次) */
 export function initSettingsPane(container, { toast } = {}) {
   if (!container) return;
@@ -364,6 +775,52 @@ export function initSettingsPane(container, { toast } = {}) {
         <div class="settings-hint" id="set-queue-limit-state"></div>
       </div>
       <div class="settings-group">
+        <div class="settings-group-title">联机听歌</div>
+        <div class="settings-hint">独立房间服务（默认关闭）：开启后本机在端口 ${PARTY_PORT} 启动；关闭即停止并释放端口。房间 8 人、队列 100 首、每人每秒 1 次队列操作，仅文字聊天；局域网模式会对同网段开放端口。创建房间会暂停并替换主应用的播放队列（默认无歌播放），退出房间恢复原单人队列；队列 / 点歌 / 歌单导入请在房间页操作。</div>
+        <label class="settings-check" for="set-party-enabled">
+          <input type="checkbox" id="set-party-enabled">
+          <span>启用联机听歌服务</span>
+        </label>
+        <div class="settings-row">
+          <div class="settings-label">监听</div>
+          <div class="settings-value">
+            <select class="settings-input" id="set-party-mode" style="width:200px">
+              <option value="local">仅本机（127.0.0.1）</option>
+              <option value="lan">局域网（同网段可加入）</option>
+            </select>
+          </div>
+        </div>
+        <div class="settings-row">
+          <div class="settings-label">公网地址</div>
+          <div class="settings-value">
+            <input class="settings-input" id="set-party-public" placeholder="https://party.example.com（可选）" maxlength="300" style="width:280px">
+          </div>
+        </div>
+        <div class="settings-hint">可选：用 Cloudflare Tunnel / frp / 反代把本机 ${PARTY_PORT} 暴露成 HTTPS 后，把公网地址填这里；房主信令改走 wss://域名/ws，邀请链接与房间页也用它。留空 = 本机 / 局域网原地址。</div>
+        <label class="settings-check" for="set-party-tunnel-auto">
+          <input type="checkbox" id="set-party-tunnel-auto">
+          <span>开启联机服务时自动启动隧道（Cloudflare Quick Tunnel）</span>
+        </label>
+        <div class="settings-actions">
+          <button class="chip" id="set-party-tunnel-start">启动隧道</button>
+          <button class="chip" id="set-party-tunnel-stop" hidden>停止隧道</button>
+        </div>
+        <div class="settings-hint" id="set-party-tunnel-state">隧道：未启动（安装版已内置 cloudflared；开发 / 网页版需要本机安装，Windows 可 winget install --id Cloudflare.cloudflared）</div>
+        <div class="settings-actions">
+          <button class="chip" id="set-party-host-start">创建房间（开始推流）</button>
+          <button class="chip" id="set-party-host-stop" hidden>结束房间</button>
+        </div>
+        <div class="settings-row">
+          <div class="settings-label">房间</div>
+          <div class="settings-value" id="set-party-room">未创建房间</div>
+        </div>
+        <div class="settings-actions">
+          <button class="chip" id="set-party-copy-invite" disabled>复制邀请链接</button>
+          <button class="chip" id="set-party-open">打开房间页</button>
+        </div>
+        <div class="settings-hint" id="set-party-state">未开启</div>
+      </div>
+      <div class="settings-group">
         <div class="settings-group-title">键位</div>
         <div class="settings-hint">点右侧按键后按下新组合键即生效；Esc 取消，Backspace / Delete 清除绑定。输入框内不触发，播放 / 切歌 / 音量以外的界面手势不受影响。右侧「全局」勾选后，REKG 失焦 / 最小化时也能触发。</div>
         <div class="set-key-list" id="set-key-list"></div>
@@ -403,6 +860,19 @@ export function initSettingsPane(container, { toast } = {}) {
   el.keyGlobalHint = container.querySelector('#set-key-global-hint');
   el.queueLimit = container.querySelector('#set-queue-limit');
   el.queueLimitState = container.querySelector('#set-queue-limit-state');
+  el.partyEnabled = container.querySelector('#set-party-enabled');
+  el.partyMode = container.querySelector('#set-party-mode');
+  el.partyOpen = container.querySelector('#set-party-open');
+  el.partyState = container.querySelector('#set-party-state');
+  el.partyHostStart = container.querySelector('#set-party-host-start');
+  el.partyHostStop = container.querySelector('#set-party-host-stop');
+  el.partyRoom = container.querySelector('#set-party-room');
+  el.partyCopyInvite = container.querySelector('#set-party-copy-invite');
+  el.partyPublic = container.querySelector('#set-party-public');
+  el.partyTunnelAuto = container.querySelector('#set-party-tunnel-auto');
+  el.partyTunnelStart = container.querySelector('#set-party-tunnel-start');
+  el.partyTunnelStop = container.querySelector('#set-party-tunnel-stop');
+  el.partyTunnelState = container.querySelector('#set-party-tunnel-state');
   container.querySelector('#set-cache-refresh')?.addEventListener('click', refreshCacheInfo);
   el.chooseDir?.addEventListener('click', chooseDir);
   container.querySelector('#set-clear-btn')?.addEventListener('click', clearCache);
@@ -415,6 +885,22 @@ export function initSettingsPane(container, { toast } = {}) {
   });
   if (el.queueLimit) el.queueLimit.value = String(getQueueLimit());
   window.__APP_QUEUE_LIMIT = getQueueLimit(); // 测试标记
+  el.partyEnabled?.addEventListener('change', onPartyToggle);
+  el.partyMode?.addEventListener('change', onPartyModeChange);
+  el.partyOpen?.addEventListener('click', openPartyPage);
+  el.partyHostStart?.addEventListener('click', startPartyHost);
+  el.partyHostStop?.addEventListener('click', stopPartyHost);
+  el.partyCopyInvite?.addEventListener('click', copyPartyInvite);
+  el.partyPublic?.addEventListener('change', onPartyPublicChange);
+  if (el.partyPublic) el.partyPublic.value = readPartyPrefs().publicUrl;
+  el.partyTunnelAuto?.addEventListener('change', onPartyAutoTunnelChange);
+  el.partyTunnelStart?.addEventListener('click', () => startPartyTunnel(false));
+  el.partyTunnelStop?.addEventListener('click', stopPartyTunnel);
+  if (!partyHostBound) {
+    partyHostBound = true;
+    partyHost.onChange(() => updatePartyHostUi());
+  }
+  refreshPartyState({ autoStart: true }); // 已保存为开启 → 应用启动时自动拉起;默认关闭时不监听端口
   container.querySelector('#set-key-reset')?.addEventListener('click', () => {
     resetBindings();
     renderKeyRows();

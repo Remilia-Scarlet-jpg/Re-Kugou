@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <!-- CSP:connect-src data:/blob: 是壁纸 dataURL fetch 与本地音乐 blob 封面回读的硬依赖,勿删;style 内联豁免来自 fx/桌词动态样式 -->
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; media-src http: https: blob:; connect-src 'self' data: blob: http://localhost:3000 http://127.0.0.1:3000; object-src 'none'; base-uri 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; media-src http: https: blob:; connect-src 'self' data: blob: http://localhost:3000 http://127.0.0.1:3000 ws://127.0.0.1:3006 ws://localhost:3006 ws: wss:; object-src 'none'; base-uri 'self'">
   <title>RE:KG</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='22' fill='%23239BFF'/><text x='50' y='72' font-size='56' font-weight='700' fill='white' text-anchor='middle' font-family='Arial,sans-serif'>RE</text></svg>">
   <link rel="stylesheet" href="css/style.css">

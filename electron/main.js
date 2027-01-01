@@ -85,6 +85,7 @@ let serverProc = null;
 let ncmProc = null;
 let qqProc = null;
 let mainWindow = null;
+let partyWindow = null; // 联机房间页(应用内独立窗口,2027-01-01)
 let quitting = false;
 
 app.setAppUserModelId(APP_ID); // 任务栏分组/通知归属
@@ -585,12 +586,14 @@ ipcMain.handle('app:cache-dir-choose', async () => {
 });
 
 // ---------- 检查更新:用系统浏览器打开 Release 页 ----------
-// 页面只能传 URL 过来,主机必须显式白名单(否则渲染进程一旦被注入就能借主进程打开任意链接)
-const OPEN_EXTERNAL_HOSTS = new Set(['github.com', 'www.github.com']);
+// 检查更新(Release)与联机房间页(公网隧道 / 自建反代):放行任意 https;http 仅放行端口 3006 的回环 / 私网 IPv4(本地房间页)
+const PARTY_HOST_RE = /^(127\.0\.0\.1|localhost|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)$/;
 ipcMain.handle('app:open-external', async (_e, url) => {
   let u;
   try { u = new URL(String(url || '')); } catch { return { ok: false, error: 'bad url' }; }
-  if (u.protocol !== 'https:' || u.username || u.password || !OPEN_EXTERNAL_HOSTS.has(u.hostname)) {
+  const isHttps = u.protocol === 'https:';
+  const isParty = u.protocol === 'http:' && u.port === '3006' && PARTY_HOST_RE.test(u.hostname);
+  if (u.username || u.password || (!isHttps && !isParty)) {
     return { ok: false, error: 'blocked' };
   }
   try {
@@ -599,6 +602,83 @@ ipcMain.handle('app:open-external', async (_e, url) => {
   } catch (e) {
     return { ok: false, error: String(e?.message || e) };
   }
+});
+
+// ---------- 联机房间页:应用内独立窗口(不调系统浏览器) ----------
+// 房间页可能来自本机 / 局域网 :3006,也可能是公网 https(quick tunnel / 自建反代 / ngrok)。
+// 独立 session 分区:与主窗 cookie 隔离;对 ngrok 域名注入其官方文档允许的
+// ngrok-skip-browser-warning 头,免得主应用里的房间窗口也被 ngrok 首次 Visit 提示页拦住
+// (浏览器邀请链接的访客仍是普通浏览器,该提示页照旧出现一次)。
+const PARTY_PARTITION = 'persist:rekg-party';
+const NGROK_HOST_RE = /(^|\.)(ngrok-free\.dev|ngrok-free\.app|ngrok\.io|ngrok\.app)$/i;
+let partySessionPrepared = false;
+function preparePartySession(win) {
+  if (partySessionPrepared) return;
+  partySessionPrepared = true;
+  try {
+    win.webContents.session.webRequest.onBeforeSendHeaders((details, callback) => {
+      const headers = details.requestHeaders || {};
+      try {
+        const host = new URL(details.url).hostname;
+        if (NGROK_HOST_RE.test(host)) headers['ngrok-skip-browser-warning'] = '1';
+      } catch { /* 非法 URL 不需要额外头 */ }
+      callback({ requestHeaders: headers });
+    });
+  } catch (e) {
+    partySessionPrepared = false;
+    console.warn('[vmp:main] party session header hook failed:', e?.message || e);
+  }
+}
+ipcMain.handle('app:open-party-window', async (_e, rawUrl) => {
+  let u;
+  try { u = new URL(String(rawUrl || '')); } catch { return { ok: false, error: 'bad url' }; }
+  const isHttps = u.protocol === 'https:';
+  const isParty = u.protocol === 'http:' && u.port === '3006' && PARTY_HOST_RE.test(u.hostname);
+  if (u.username || u.password || (!isHttps && !isParty)) return { ok: false, error: 'blocked' };
+  const target = u.toString();
+
+  if (partyWindow && !partyWindow.isDestroyed()) {
+    if (partyWindow.isMinimized()) partyWindow.restore();
+    partyWindow.show();
+    partyWindow.focus();
+    try {
+      if (partyWindow.webContents.getURL() !== target) await partyWindow.loadURL(target);
+      return { ok: true, reused: true };
+    } catch (e) {
+      return { ok: false, error: String(e?.message || e) };
+    }
+  }
+
+  partyWindow = new BrowserWindow({
+    width: 1180,
+    height: 780,
+    minWidth: 860,
+    minHeight: 580,
+    frame: false,            // 与主窗一致:无边框,顶栏控件由 party-preload.js 注入
+    title: 'RE:KG · 一起听',
+    backgroundColor: '#F3EFE7', // 房间页暖纸底,防白闪
+    show: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'party-preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true,
+      backgroundThrottling: false, // 最小化时仍要让房间页的 WebRTC / 定时器正常工作
+      partition: PARTY_PARTITION,
+    },
+  });
+  preparePartySession(partyWindow);
+  const origin = u.origin;
+  // 房间页不需要弹新窗;同时禁止窗口内跳到别的 origin(?code= 重定向仍同源)。
+  partyWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  partyWindow.webContents.on('will-navigate', (ev, nextUrl) => {
+    try { if (new URL(nextUrl).origin === origin) return; } catch { /* fall through */ }
+    ev.preventDefault();
+  });
+  partyWindow.on('closed', () => { partyWindow = null; });
+  partyWindow.loadURL(target).catch((e) => console.warn('[vmp:main] party window load failed:', e?.message || e));
+  return { ok: true };
 });
 
 // ---------- 生命周期 ----------

@@ -1,0 +1,1237 @@
+/* RE:KG 一起听 · 房间页逻辑(M2:共享队列 / 全员点播 / 搜索与歌单导入 / 房主音频接收) */
+(function () {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const params = new URLSearchParams(location.search);
+  const ui = {
+    nameInput: $('nameInput'),
+    codeInput: $('codeInput'),
+    lobby: $('lobby'),
+    createBtn: $('createBtn'),
+    joinBtn: $('joinBtn'),
+    lobbyNote: $('lobbyNote'),
+    roomBar: $('roomBar'),
+    roomName: $('roomName'),
+    roomCode: $('roomCode'),
+    memberCount: $('memberCount'),
+    connState: $('connState'),
+    roomView: $('roomView'),
+    stageEmpty: $('stageEmpty'),
+    stageHint: $('stageHint'),
+    nowPlaying: $('nowPlaying'),
+    cover: $('cover'),
+    coverPlaceholder: $('coverPlaceholder'),
+    npTitle: $('npTitle'),
+    npArtist: $('npArtist'),
+    npLyrics: $('npLyrics'),
+    seats: $('seats'),
+    roomBarBottom: $('roomBarBottom'),
+    queueBtn: $('queueBtn'),
+    chatBtn: $('chatBtn'),
+    leaveBtn: $('leaveBtn'),
+    inviteBtn: $('inviteBtn'),
+    queuePanel: $('queuePanel'),
+    queueRev: $('queueRev'),
+    queueList: $('queueList'),
+    queueFilterInput: $('queueFilterInput'),
+    queueImportBtn: $('queueImportBtn'),
+    queueClearBtn: $('queueClearBtn'),
+    partySearchForm: $('partySearchForm'),
+    partySearchInput: $('partySearchInput'),
+    searchResults: $('searchResults'),
+    chatPanel: $('chatPanel'),
+    chatList: $('chatList'),
+    chatForm: $('chatForm'),
+    chatInput: $('chatInput'),
+    toast: $('toast'),
+    listenBar: $('listenBar'),
+    listenText: $('listenText'),
+    listenPlayBtn: $('listenPlayBtn'),
+    listenMuteBtn: $('listenMuteBtn'),
+    partyAudio: $('partyAudio'),
+    prevBtn: $('prevBtn'),
+    playBtn: $('playBtn'),
+    nextBtn: $('nextBtn'),
+    transportHint: $('transportHint'),
+    seekBar: $('seekBar'),
+    seekCur: $('seekCur'),
+    seekDur: $('seekDur'),
+    importModal: $('importModal'),
+    importClose: $('importClose'),
+    importForm: $('importForm'),
+    importUrl: $('importUrl'),
+    importStatus: $('importStatus'),
+    importList: $('importList'),
+    importSelectAll: $('importSelectAll'),
+    importConfirm: $('importConfirm'),
+  };
+
+  let ws = null;
+  let connected = false;
+  let you = null;
+  let room = null;
+  let toastTimer = null;
+  let opSeq = 0;
+  let reqSeq = 0;
+
+  // WebRTC 收听
+  let pc = null;
+  let pcHostId = null;
+  let pendingIce = [];
+  let audioStarted = false;
+
+  // 队列 / 搜索 / 歌单导入
+  let queueFilter = '';
+  let dragQueueId = null;
+  let searchItems = [];
+  let searchPending = null;
+  let searchError = '';
+  let importItems = [];
+  let importReqId = null;
+  const pendingRequests = new Map(); // requestId -> { kind, timer }
+  const pendingOps = new Map();      // opId -> { kind }
+  let lyrics = null;
+  let lyricIdx = -1;
+  let progressBase = { position: 0, at: 0, duration: 0, playing: false };
+  let seeking = false;
+  let seekStartValue = 0;
+  let selfName = '';
+  let reconnectTimer = null;
+  let reconnectAttempts = 0;
+  let reconnecting = false;
+  let iceServers = [];
+
+  const REJECT_TEXT = {
+    rate_limited: '队列操作太快了：每人每秒只能操作 1 次',
+    queue_full: '队列已满（100 首）',
+    not_found: '这首歌已经不在队列里了',
+    invalid: '这首歌不可用（可能解析失败或信息不完整）',
+    forbidden: '只有房主可以解析曲目',
+    unplayable: '这首歌解析失败，无法播放',
+    no_current: '当前没有正在播放的曲目',
+    no_playable: '队列里没有可播放的曲目',
+  };
+  const ERROR_TEXT = {
+    room_not_found: '房间不存在或已关闭',
+    room_full: '房间已满（8 人）',
+    already_in_room: '已经在一个房间里了',
+    chat_rate_limited: '消息太快了，稍等一下',
+    empty_message: '消息不能为空',
+    not_in_room: '还没有加入房间',
+    member_not_found: '目标成员不在房间',
+    rate_limited: '操作太快了，稍后再试',
+    no_host: '房主不在房间',
+    invalid: '请求内容不合法',
+    forbidden: '没有权限',
+  };
+
+  function toast(text) {
+    if (!ui.toast || !text) return;
+    ui.toast.textContent = String(text);
+    ui.toast.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { ui.toast.hidden = true; }, 2800);
+  }
+
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text != null) node.textContent = text;
+    return node;
+  }
+
+  function makeOpId() {
+    opSeq += 1;
+    return `op-${Date.now().toString(36)}-${opSeq.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  }
+
+  function makeRequestId() {
+    reqSeq += 1;
+    return `r-${Date.now().toString(36)}-${reqSeq}`;
+  }
+
+  function guestName() {
+    try {
+      const saved = sessionStorage.getItem('vmp.party.guest');
+      if (saved) return saved;
+      const name = '游客' + String(Math.floor(100 + Math.random() * 900));
+      sessionStorage.setItem('vmp.party.guest', name);
+      return name;
+    } catch {
+      return '游客';
+    }
+  }
+
+  // ---------- 房主音频接收(WebRTC 应答方) ----------
+  function setListenState(text, needGesture) {
+    if (!ui.listenBar) return;
+    ui.listenBar.hidden = !text;
+    if (ui.listenText) ui.listenText.textContent = text || '';
+    if (ui.listenPlayBtn) ui.listenPlayBtn.hidden = !needGesture;
+    if (ui.listenMuteBtn) {
+      ui.listenMuteBtn.hidden = !text || !!needGesture;
+      ui.listenMuteBtn.textContent = ui.partyAudio && ui.partyAudio.muted ? '取消静音' : '静音';
+    }
+  }
+
+  async function startAudio(stream) {
+    if (!ui.partyAudio) return;
+    try { ui.partyAudio.srcObject = stream; } catch { /* ignore */ }
+    try {
+      await ui.partyAudio.play();
+      audioStarted = true;
+      setListenState('正在收听房主音频', false);
+    } catch {
+      audioStarted = false;
+      setListenState('点击开始收听房主音频', true);
+    }
+  }
+
+  function closePc() {
+    if (pc) {
+      try {
+        pc.onicecandidate = null;
+        pc.ontrack = null;
+        pc.onconnectionstatechange = null;
+        pc.close();
+      } catch { /* ignore */ }
+    }
+    pc = null;
+    pcHostId = null;
+    pendingIce = [];
+    audioStarted = false;
+    if (ui.partyAudio) {
+      try { ui.partyAudio.pause(); } catch { /* ignore */ }
+      try { ui.partyAudio.srcObject = null; } catch { /* ignore */ }
+    }
+    setListenState('', false);
+  }
+
+  function ensurePc(hostId) {
+    if (pc && pcHostId === hostId) return pc;
+    closePc();
+    pcHostId = hostId;
+    pc = new RTCPeerConnection({ iceServers });
+    pc.onicecandidate = (ev) => {
+      if (!ev.candidate || !pcHostId) return;
+      const cand = ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate;
+      sendRaw({ type: 'signal', to: pcHostId, data: { kind: 'ice', candidate: cand } });
+    };
+    pc.ontrack = (ev) => {
+      const stream = (ev.streams && ev.streams[0]) || new MediaStream([ev.track]);
+      startAudio(stream);
+    };
+    pc.onconnectionstatechange = () => {
+      if (!pc) return;
+      if (pc.connectionState === 'connected') setListenState(audioStarted ? '正在收听房主音频' : '点击开始收听房主音频', !audioStarted);
+      else if (pc.connectionState === 'failed') setListenState('音频连接失败', false);
+      else if (pc.connectionState === 'disconnected') setListenState('音频连接中断…', false);
+      else if (pc.connectionState === 'closed') setListenState('', false);
+    };
+    return pc;
+  }
+
+  async function handleSignal(msg) {
+    if (!room || !you) return;
+    const data = msg.data || {};
+    if (!room.hostId || msg.from !== room.hostId || room.hostId === you.id) return; // 只有房主推流
+    if (data.kind === 'offer' && data.sdp) {
+      try {
+        const conn = ensurePc(msg.from);
+        await conn.setRemoteDescription({ type: 'offer', sdp: data.sdp });
+        for (const c of pendingIce.splice(0)) await conn.addIceCandidate(c).catch(() => {});
+        const answer = await conn.createAnswer();
+        await conn.setLocalDescription(answer);
+        sendRaw({ type: 'signal', to: msg.from, data: { kind: 'answer', sdp: answer.sdp } });
+      } catch {
+        setListenState('音频协商失败', false);
+      }
+      return;
+    }
+    if (data.kind === 'ice' && data.candidate && pc && pcHostId === msg.from) {
+      if (pc.remoteDescription) pc.addIceCandidate(data.candidate).catch(() => {});
+      else pendingIce.push(data.candidate);
+    }
+  }
+
+  // ---------- 连接 ----------
+  function setConn(on) {
+    connected = !!on;
+    if (ui.connState) {
+      ui.connState.textContent = on ? '已连接' : '离线';
+      ui.connState.classList.toggle('on', !!on);
+    }
+  }
+
+  function connect() {
+    return new Promise((resolve, reject) => {
+      if (ws && ws.readyState === WebSocket.OPEN) return resolve();
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      let sock;
+      try {
+        sock = new WebSocket(`${proto}//${location.host}/ws`);
+      } catch (e) {
+        return reject(e);
+      }
+      ws = sock;
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { sock.close(); } catch { /* ignore */ }
+        reject(new Error('连接超时'));
+      }, 7000);
+      sock.onopen = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        setConn(true);
+        resolve();
+      };
+      sock.onmessage = (ev) => {
+        let msg;
+        try { msg = JSON.parse(ev.data); } catch { return; }
+        onMessage(msg);
+      };
+      sock.onerror = () => {
+        setConn(false);
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(new Error('连接失败'));
+      };
+      sock.onclose = () => {
+        clearTimeout(timer);
+        setConn(false);
+        if (ws === sock) ws = null;
+        if (!settled) {
+          settled = true;
+          reject(new Error('连接被关闭'));
+        }
+        if (room) {
+          // 与房间断开:保留 room 信息,自动重连并重新加入
+          closePc();
+          clearAllRequests();
+          pendingOps.clear();
+          scheduleReconnect();
+        }
+      };
+    });
+  }
+
+  function scheduleReconnect() {
+    if (!room || reconnectTimer) return;
+    if (reconnectAttempts >= 8) {
+      toast('重连失败：房间可能已关闭');
+      resetToLobby();
+      return;
+    }
+    reconnectAttempts += 1;
+    const delay = Math.min(1000 * Math.pow(1.6, reconnectAttempts - 1), 10000);
+    if (ui.connState) {
+      ui.connState.textContent = `重连中 ${reconnectAttempts}`;
+      ui.connState.classList.remove('on');
+    }
+    reconnectTimer = setTimeout(async () => {
+      reconnectTimer = null;
+      if (!room) return;
+      const code = room.code;
+      try {
+        await connect();
+      } catch {
+        scheduleReconnect();
+        return;
+      }
+      reconnecting = true;
+      if (!sendRaw({ type: 'room.join', code, name: selfName || '游客' })) scheduleReconnect();
+    }, delay);
+  }
+
+  function sendRaw(obj) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      toast('尚未连接到房间服务');
+      return false;
+    }
+    ws.send(JSON.stringify(obj));
+    return true;
+  }
+
+  // ---------- 请求超时管理 ----------
+  function trackRequest(requestId, kind, ms, onTimeout) {
+    const timer = setTimeout(() => {
+      pendingRequests.delete(requestId);
+      if (typeof onTimeout === 'function') onTimeout(requestId, kind);
+    }, ms);
+    pendingRequests.set(requestId, { kind, timer });
+  }
+
+  function settleRequest(requestId) {
+    const r = pendingRequests.get(requestId);
+    if (!r) return null;
+    clearTimeout(r.timer);
+    pendingRequests.delete(requestId);
+    return r.kind;
+  }
+
+  function clearAllRequests() {
+    for (const r of pendingRequests.values()) clearTimeout(r.timer);
+    pendingRequests.clear();
+  }
+
+  // ---------- 消息处理 ----------
+  function onMessage(msg) {
+    if (!msg || typeof msg.type !== 'string') return;
+    if (msg.type === 'room.state') {
+      const prevHost = room ? room.hostId : null;
+      you = msg.you || null;
+      room = msg.room || null;
+      if (!room) return;
+      if (Array.isArray(room.iceServers)) iceServers = room.iceServers;
+      if (prevHost && prevHost !== room.hostId) closePc();
+      if (you && room.hostId === you.id) closePc();
+      if (!room.playback) room.playback = null;
+      if (reconnecting) {
+        reconnecting = false;
+        reconnectAttempts = 0;
+        toast('已重新连接房间');
+      }
+      if (room.playback) applyPlaybackBase(room.playback);
+      enterRoomUi();
+      renderAll();
+      updateProgressUi();
+      return;
+    }
+    if (msg.type === 'playback.update') {
+      if (room) {
+        room.playback = msg.playback || null;
+        if (msg.playback) applyPlaybackBase(msg.playback);
+        renderStage();
+        updateProgressUi();
+      }
+      return;
+    }
+    if (msg.type === 'lyrics.update') {
+      lyrics = {
+        queueId: msg.queueId,
+        static: !!msg.static,
+        lines: Array.isArray(msg.lines) ? msg.lines : [],
+      };
+      lyricIdx = -1;
+      renderLyrics();
+      return;
+    }
+    if (msg.type === 'chat.new') {
+      if (!room || !msg.message) return;
+      if (!Array.isArray(room.messages)) room.messages = [];
+      if (!room.messages.some((m) => m.id === msg.message.id)) room.messages.push(msg.message);
+      if (room.messages.length > 50) room.messages.splice(0, room.messages.length - 50);
+      renderChat();
+      return;
+    }
+    if (msg.type === 'queue.added') {
+      const pending = pendingOps.get(msg.opId);
+      if (msg.opId) pendingOps.delete(msg.opId);
+      const dropped = Number(msg.dropped) || 0;
+      if (pending && pending.kind === 'import') {
+        closeImport();
+        toast(dropped > 0
+          ? `已导入 ${msg.added} 首到队尾，${dropped} 首超出上限未加入`
+          : `已导入 ${msg.added} 首到队尾`);
+      } else {
+        const placeText = msg.place === 'next' ? '下一首' : '队尾';
+        toast(dropped > 0
+          ? `已加入 ${msg.added} 首到${placeText}，${dropped} 首未加入`
+          : `已加入${placeText}`);
+      }
+      return;
+    }
+    if (msg.type === 'queue.reject') {
+      if (msg.opId) pendingOps.delete(msg.opId);
+      if (msg.reason && msg.reason !== 'noop') {
+        toast(REJECT_TEXT[msg.reason] || `队列操作被拒绝：${msg.reason}`);
+      }
+      return;
+    }
+    if (msg.type === 'search.result') {
+      settleRequest(msg.requestId);
+      searchPending = null;
+      searchError = '';
+      searchItems = Array.isArray(msg.items) ? msg.items : [];
+      renderSearchResults();
+      return;
+    }
+    if (msg.type === 'playlist.result') {
+      settleRequest(msg.requestId);
+      if (!importReqId || msg.requestId !== importReqId) return;
+      if (msg.error) {
+        importItems = [];
+        ui.importList.textContent = '';
+        ui.importStatus.textContent = `解析失败：${msg.error}`;
+        ui.importSelectAll.hidden = true;
+        ui.importConfirm.hidden = true;
+        return;
+      }
+      importItems = Array.isArray(msg.items) ? msg.items : [];
+      const total = Number(msg.total) || importItems.length;
+      let status = `「${msg.name || '歌单'}」共 ${total} 首`;
+      if (msg.truncated || total > importItems.length) status += `（最多列出前 ${importItems.length} 首）`;
+      ui.importStatus.textContent = status;
+      renderImportList();
+      return;
+    }
+    if (msg.type === 'error') {
+      if ((msg.code === 'room_not_found' || msg.code === 'room_full') && reconnecting) {
+        reconnecting = false;
+        toast(ERROR_TEXT[msg.code] || '房间不存在或已关闭');
+        resetToLobby();
+        return;
+      }
+      if (msg.code === 'rate_limited' && searchPending) {
+        settleRequest(searchPending);
+        searchPending = null;
+        searchError = '搜索太快了，每秒只能搜 1 次';
+        renderSearchResults();
+      }
+      toast(ERROR_TEXT[msg.code] || msg.message || '操作失败');
+      return;
+    }
+    if (msg.type === 'room.left') {
+      resetToLobby();
+      return;
+    }
+    if (msg.type === 'signal') {
+      window.dispatchEvent(new CustomEvent('party:signal', { detail: msg }));
+      handleSignal(msg);
+      return;
+    }
+    if (msg.type === 'pong') {
+      window.__APP_PARTY.lastPong = { t: msg.t, serverTs: msg.serverTs, at: Date.now() };
+    }
+  }
+
+  // ---------- 进入/退出房间 ----------
+  function enterRoomUi() {
+    ui.lobby.hidden = true;
+    ui.roomView.hidden = false;
+    ui.roomBar.hidden = false;
+    ui.roomBarBottom.hidden = false;
+    if (ui.lobbyNote) ui.lobbyNote.textContent = '';
+    if (room.name) document.title = `${room.name} · RE:KG 一起听`;
+  }
+
+  function resetToLobby() {
+    closePc();
+    clearAllRequests();
+    closeImport();
+    pendingOps.clear();
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    reconnectAttempts = 0;
+    reconnecting = false;
+    iceServers = [];
+    lyrics = null;
+    lyricIdx = -1;
+    progressBase = { position: 0, at: 0, duration: 0, playing: false };
+    seeking = false;
+    if (ui.seekBar) ui.seekBar.value = '0';
+    if (ui.seekCur) ui.seekCur.textContent = '0:00';
+    if (ui.seekDur) ui.seekDur.textContent = '--:--';
+    if (ui.npLyrics) ui.npLyrics.textContent = '';
+    room = null;
+    you = null;
+    try { if (ws) ws.close(); } catch { /* ignore */ }
+    ws = null;
+    setConn(false);
+    ui.roomView.hidden = true;
+    ui.roomBar.hidden = true;
+    ui.roomBarBottom.hidden = true;
+    ui.queuePanel.hidden = true;
+    ui.chatPanel.hidden = true;
+    ui.lobby.hidden = false;
+    ui.memberCount.textContent = '未加入';
+    ui.memberCount.classList.remove('on');
+    ui.seats.textContent = '';
+    ui.queueList.textContent = '';
+    ui.chatList.textContent = '';
+    ui.searchResults.hidden = true;
+    ui.searchResults.textContent = '';
+    ui.roomName.textContent = '';
+    ui.roomCode.textContent = '';
+    queueFilter = '';
+    dragQueueId = null;
+    searchItems = [];
+    searchPending = null;
+    searchError = '';
+    if (ui.queueFilterInput) ui.queueFilterInput.value = '';
+    if (ui.partySearchInput) ui.partySearchInput.value = '';
+    document.title = 'RE:KG · 一起听';
+  }
+
+  function renderAll() {
+    if (!room) return;
+    renderHeader();
+    renderSeats();
+    renderStage();
+    renderTransport();
+    renderQueue();
+    renderChat();
+  }
+
+  function renderHeader() {
+    ui.roomName.textContent = room.name || '房间';
+    ui.roomCode.textContent = room.code || '';
+    const n = Array.isArray(room.members) ? room.members.length : 0;
+    const max = room.maxMembers || 8;
+    ui.memberCount.textContent = `${n}/${max} 人`;
+    ui.memberCount.classList.toggle('on', n > 0);
+  }
+
+  function renderSeats() {
+    ui.seats.textContent = '';
+    const members = Array.isArray(room.members) ? room.members : [];
+    for (const m of members) {
+      const seat = el('div', 'seat' + (m.isHost || m.id === room.hostId ? ' host' : ''));
+      const avatar = el('div', 'seat-avatar', String(m.name || '?').slice(0, 1).toUpperCase());
+      avatar.title = m.name || '';
+      const name = el('div', 'seat-name', m.name || '游客');
+      name.title = m.name || '';
+      seat.appendChild(avatar);
+      seat.appendChild(name);
+      if (m.isHost || m.id === room.hostId) seat.appendChild(el('div', 'seat-tag', '房主'));
+      if (you && m.id === you.id) seat.title = '这是你';
+      ui.seats.appendChild(seat);
+    }
+  }
+
+  function renderStage() {
+    const items = (room.queue && Array.isArray(room.queue.items)) ? room.queue.items : [];
+    const curId = room.currentQueueId || null;
+    const item = curId ? items.find((it) => it.queueId === curId) : null;
+    const pb = room.playback;
+    let title = '';
+    let artists = '';
+    let cover = '';
+    if (curId) {
+      if (item && item.canonical) {
+        title = item.canonical.title || '';
+        artists = item.canonical.artists || '';
+        cover = item.canonical.cover || '';
+      }
+      if (!cover && pb && pb.cover) cover = pb.cover;
+      if (!title && pb && pb.title) { title = pb.title; artists = pb.artists || ''; }
+    }
+    if (title) {
+      ui.stageEmpty.hidden = true;
+      ui.nowPlaying.hidden = false;
+      ui.npTitle.textContent = title;
+      ui.npArtist.textContent = artists;
+      if (cover) {
+        ui.cover.hidden = false;
+        ui.coverPlaceholder.hidden = true;
+        ui.cover.src = cover;
+      } else {
+        ui.cover.hidden = true;
+        ui.coverPlaceholder.hidden = false;
+      }
+    } else {
+      ui.nowPlaying.hidden = true;
+      ui.stageEmpty.hidden = false;
+      ui.stageHint.textContent = items.length
+        ? '房间当前没有播放的歌曲 —— 在队列里点一首开始播放'
+        : '房间当前没有播放的歌曲 —— 在队列里搜索 / 导入歌曲后点击播放';
+    }
+  }
+
+  function renderTransport() {
+    if (!ui.playBtn) return;
+    const items = room.queue?.items || [];
+    const hasQueue = items.length > 0;
+    const curId = room.currentQueueId || null;
+    ui.playBtn.textContent = room.playing ? '暂停' : '播放';
+    ui.playBtn.disabled = !curId;
+    if (ui.prevBtn) ui.prevBtn.disabled = !hasQueue;
+    if (ui.nextBtn) ui.nextBtn.disabled = !hasQueue;
+    if (ui.transportHint) {
+      ui.transportHint.textContent = room.playing
+        ? `播放中 · 队列 ${items.length} 首`
+        : (hasQueue ? `已暂停 · 队列 ${items.length} 首` : '房间默认无歌曲播放');
+    }
+  }
+
+  function fmtTime(sec) {
+    const n = Math.max(0, Math.round(Number(sec) || 0));
+    const m = Math.floor(n / 60);
+    const s = n % 60;
+    return `${m}:${String(s).padStart(2, '0')}`;
+  }
+
+  // ---------- 进度 / seek / 歌词(M3) ----------
+  function currentDuration() {
+    if (!room) return 0;
+    const pb = room.playback;
+    if (pb && Number(pb.duration)) return Number(pb.duration);
+    const items = room.queue?.items || [];
+    const it = items.find((x) => x.queueId === room.currentQueueId);
+    return Number(it?.canonical?.duration) || 0;
+  }
+
+  function applyPlaybackBase(pb) {
+    if (!pb) return;
+    progressBase = {
+      position: Math.max(0, Number(pb.position) || 0),
+      duration: Math.max(0, Number(pb.duration) || 0),
+      at: Date.now(),
+      playing: !!(room && room.playing && pb.playing),
+    };
+    lyricIdx = -1;
+  }
+
+  function currentProgress() {
+    if (!room || !room.currentQueueId) return { pos: 0, dur: 0 };
+    const dur = progressBase.duration || currentDuration();
+    if (!dur) return { pos: 0, dur: 0 };
+    let pos = progressBase.position;
+    if (progressBase.playing) pos += (Date.now() - progressBase.at) / 1000;
+    return { pos: Math.max(0, Math.min(dur, pos)), dur };
+  }
+
+  function updateProgressUi() {
+    if (!room) return;
+    const { pos, dur } = currentProgress();
+    const duration = dur || currentDuration();
+    if (ui.seekBar) {
+      ui.seekBar.max = String(Math.max(1, Math.round(duration)));
+      if (!seeking) ui.seekBar.value = String(Math.round(pos));
+      ui.seekBar.disabled = !room.currentQueueId;
+    }
+    if (ui.seekCur) ui.seekCur.textContent = fmtTime(seeking ? Number(ui.seekBar.value) : pos);
+    if (ui.seekDur) ui.seekDur.textContent = duration ? fmtTime(duration) : '--:--';
+    renderLyrics(pos);
+  }
+
+  function renderLyrics(pos) {
+    const box = ui.npLyrics;
+    if (!box) return;
+    if (!room || !room.currentQueueId || !lyrics || lyrics.queueId !== room.currentQueueId || !lyrics.lines?.length) {
+      if (lyricIdx !== -2) {
+        box.textContent = '';
+        lyricIdx = -2;
+      }
+      return;
+    }
+    if (lyrics.static) {
+      if (lyricIdx === -3) return;
+      lyricIdx = -3;
+      box.textContent = '';
+      for (const line of lyrics.lines.slice(0, 3)) {
+        const d = el('div', 'ly-line', line.text || '');
+        box.appendChild(d);
+      }
+      return;
+    }
+    let idx = 0;
+    for (let i = 0; i < lyrics.lines.length; i += 1) {
+      const t = lyrics.lines[i].time;
+      if (typeof t === 'number' && t <= pos) idx = i;
+      else if (typeof t === 'number' && t > pos) break;
+    }
+    if (idx === lyricIdx) return;
+    lyricIdx = idx;
+    box.textContent = '';
+    const cur = lyrics.lines[idx];
+    if (!cur) return;
+    const prev = idx > 0 ? lyrics.lines[idx - 1] : null;
+    const next = idx + 1 < lyrics.lines.length ? lyrics.lines[idx + 1] : null;
+    if (prev) box.appendChild(el('div', 'ly-line', prev.text || ''));
+    const curEl = el('div', 'ly-line cur', cur.text || '');
+    if (cur.trans) curEl.appendChild(el('span', 'ly-trans', cur.trans));
+    box.appendChild(curEl);
+    if (next) box.appendChild(el('div', 'ly-line', next.text || ''));
+  }
+
+  const STATUS_TEXT = { pending: '等待房主解析', ready: '已解析', failed: '解析失败' };
+
+  function queueMatches(it, words) {
+    if (!words.length) return true;
+    const hay = `${it.canonical?.title || ''} ${it.canonical?.artists || ''}`.toLowerCase();
+    return words.every((w) => hay.includes(w));
+  }
+
+  function renderQueue() {
+    const q = room.queue || { items: [], rev: 0 };
+    if (ui.queueRev) ui.queueRev.textContent = `rev ${q.rev || 0}`;
+    ui.queueList.textContent = '';
+    const items = Array.isArray(q.items) ? q.items : [];
+    const words = queueFilter.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const filtering = words.length > 0;
+    if (!items.length) {
+      ui.queueList.appendChild(el('div', 'empty', '队列还是空的。搜索歌曲或点「导入歌单」加歌。'));
+      return;
+    }
+    let shown = 0;
+    for (let idx = 0; idx < items.length; idx += 1) {
+      const it = items[idx];
+      if (!queueMatches(it, words)) continue;
+      shown += 1;
+      const isCurrent = room.currentQueueId === it.queueId;
+      const row = el('div', 'q-item' + (isCurrent ? ' current' : ''));
+      row.draggable = !filtering;
+      row.dataset.qid = it.queueId;
+
+      const main = el('div', 'q-main');
+      const titleLine = el('div', 'q-title');
+      titleLine.appendChild(document.createTextNode(it.canonical?.title || '未命名'));
+      if (isCurrent) titleLine.appendChild(el('span', 'qi-now', room.playing ? '播放中' : '当前'));
+      main.appendChild(titleLine);
+      const meta = el('div', 'q-meta');
+      if (it.canonical?.artists) meta.appendChild(el('span', '', it.canonical.artists));
+      meta.appendChild(el('span', '', `点歌：${it.addedBy?.name || '未知'}`));
+      const chip = el('span', `q-status ${it.status || ''}`, STATUS_TEXT[it.status] || it.status || '');
+      if (it.status === 'failed' && it.reason) chip.title = it.reason;
+      meta.appendChild(chip);
+      main.appendChild(meta);
+      main.addEventListener('click', () => {
+        sendRaw({ type: 'queue.play', queueId: it.queueId, opId: makeOpId() });
+      });
+      row.appendChild(main);
+
+      const btns = el('div', 'q-btns');
+      const top = el('button', 'q-btn', '↑');
+      top.type = 'button';
+      top.title = '置顶';
+      top.disabled = idx === 0 || filtering;
+      top.addEventListener('click', (e) => {
+        e.stopPropagation();
+        sendRaw({ type: 'queue.move', queueId: it.queueId, where: 'top', opId: makeOpId() });
+      });
+      const bottom = el('button', 'q-btn', '↓');
+      bottom.type = 'button';
+      bottom.title = '置底';
+      bottom.disabled = idx === items.length - 1 || filtering;
+      bottom.addEventListener('click', (e) => {
+        e.stopPropagation();
+        sendRaw({ type: 'queue.move', queueId: it.queueId, where: 'bottom', opId: makeOpId() });
+      });
+      const del = el('button', 'q-del', '✕');
+      del.type = 'button';
+      del.title = '从队列移除（当前播放的曲目删除后自动接下一首）';
+      del.addEventListener('click', (e) => {
+        e.stopPropagation();
+        sendRaw({ type: 'queue.remove', queueId: it.queueId, opId: makeOpId() });
+      });
+      btns.appendChild(top);
+      btns.appendChild(bottom);
+      btns.appendChild(del);
+      row.appendChild(btns);
+
+      if (!filtering) {
+        row.addEventListener('dragstart', (e) => {
+          dragQueueId = it.queueId;
+          row.classList.add('dragging');
+          try {
+            e.dataTransfer.effectAllowed = 'move';
+            e.dataTransfer.setData('text/plain', it.queueId);
+          } catch { /* ignore */ }
+        });
+        row.addEventListener('dragover', (e) => {
+          if (!dragQueueId || dragQueueId === it.queueId) return;
+          e.preventDefault();
+          row.classList.add('drag-over');
+        });
+        row.addEventListener('dragleave', () => row.classList.remove('drag-over'));
+        row.addEventListener('drop', (e) => {
+          e.preventDefault();
+          row.classList.remove('drag-over');
+          const fromId = dragQueueId;
+          dragQueueId = null;
+          if (!fromId || fromId === it.queueId) return;
+          sendRaw({ type: 'queue.move', queueId: fromId, toIndex: idx, opId: makeOpId() });
+        });
+        row.addEventListener('dragend', () => {
+          dragQueueId = null;
+          row.classList.remove('dragging');
+          ui.queueList.querySelectorAll('.drag-over').forEach((n) => n.classList.remove('drag-over'));
+        });
+      }
+      ui.queueList.appendChild(row);
+    }
+    if (!shown) {
+      ui.queueList.appendChild(el('div', 'empty', '队列里没有匹配的歌曲'));
+    }
+  }
+
+  function renderSearchResults() {
+    if (!ui.searchResults) return;
+    ui.searchResults.textContent = '';
+    if (searchPending) {
+      ui.searchResults.hidden = false;
+      ui.searchResults.appendChild(el('div', 'empty', '搜索中…'));
+      return;
+    }
+    if (searchError) {
+      ui.searchResults.hidden = false;
+      ui.searchResults.appendChild(el('div', 'empty', searchError));
+      return;
+    }
+    if (!searchItems.length) {
+      ui.searchResults.hidden = true;
+      return;
+    }
+    ui.searchResults.hidden = false;
+    searchItems.forEach((it) => {
+      const row = el('div', 'sr-item');
+      const main = el('div', 'sr-main');
+      main.appendChild(el('div', 'sr-title', it.title || '未命名'));
+      const metaText = [it.artists || '', it.duration ? fmtTime(it.duration) : ''].filter(Boolean).join(' · ');
+      main.appendChild(el('div', 'sr-meta', metaText));
+      const add = el('button', 'sr-add', '＋');
+      add.type = 'button';
+      add.title = '加入下一首；按住 Shift 点击 = 加到队尾';
+      const doAdd = (ev) => {
+        if (ev) { ev.preventDefault(); ev.stopPropagation(); }
+        const append = !!(ev && ev.shiftKey);
+        const opId = makeOpId();
+        pendingOps.set(opId, { kind: 'search' });
+        if (!sendRaw({ type: 'queue.add', items: [it], place: append ? 'tail' : 'next', opId })) {
+          pendingOps.delete(opId);
+        }
+      };
+      add.addEventListener('click', doAdd);
+      row.addEventListener('click', doAdd);
+      row.appendChild(main);
+      row.appendChild(add);
+      ui.searchResults.appendChild(row);
+    });
+  }
+
+  function fmtChatTime(ts) {
+    try {
+      return new Date(ts).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' });
+    } catch {
+      return '';
+    }
+  }
+
+  function renderChat() {
+    if (!room) return;
+    const keepBottom = ui.chatList.scrollHeight - ui.chatList.scrollTop - ui.chatList.clientHeight < 60;
+    ui.chatList.textContent = '';
+    const messages = Array.isArray(room.messages) ? room.messages : [];
+    if (!messages.length) {
+      ui.chatList.appendChild(el('div', 'empty', '还没有人说话。'));
+      return;
+    }
+    for (const m of messages) {
+      const item = el('div', 'msg');
+      const head = el('div', 'msg-head');
+      head.appendChild(el('span', 'msg-name', m.name || '游客'));
+      head.appendChild(el('span', '', fmtChatTime(m.ts)));
+      item.appendChild(head);
+      item.appendChild(el('div', 'msg-text', m.text || ''));
+      ui.chatList.appendChild(item);
+    }
+    if (keepBottom || !ui.chatPanel.hidden) ui.chatList.scrollTop = ui.chatList.scrollHeight;
+  }
+
+  // ---------- 搜索 ----------
+  function doSearch(ev) {
+    if (ev) ev.preventDefault();
+    const query = ui.partySearchInput.value.trim();
+    if (!query) return;
+    const requestId = makeRequestId();
+    searchPending = requestId;
+    searchError = '';
+    searchItems = [];
+    renderSearchResults();
+    trackRequest(requestId, 'search', 12000, (rid) => {
+      if (searchPending !== rid) return;
+      searchPending = null;
+      searchError = '搜索超时：房主可能不在房间';
+      renderSearchResults();
+    });
+    sendRaw({ type: 'search.request', requestId, query });
+  }
+
+  // ---------- 歌单导入 ----------
+  function openImport() {
+    if (!room) return;
+    ui.importModal.hidden = false;
+    ui.importStatus.textContent = '';
+    ui.importList.textContent = '';
+    ui.importUrl.value = '';
+    ui.importSelectAll.hidden = true;
+    ui.importConfirm.hidden = true;
+    importItems = [];
+    importReqId = null;
+    try { ui.importUrl.focus(); } catch { /* ignore */ }
+  }
+
+  function closeImport() {
+    if (ui.importModal) ui.importModal.hidden = true;
+    importReqId = null;
+    importItems = [];
+    if (ui.importList) ui.importList.textContent = '';
+    if (ui.importSelectAll) ui.importSelectAll.hidden = true;
+    if (ui.importConfirm) ui.importConfirm.hidden = true;
+  }
+
+  function updateImportCount() {
+    const boxes = [...ui.importList.querySelectorAll('input[type=checkbox]')];
+    const n = boxes.filter((b) => b.checked).length;
+    ui.importConfirm.textContent = n ? `导入选中（${n} 首）` : '导入选中';
+    ui.importConfirm.disabled = n === 0;
+    ui.importSelectAll.textContent = (boxes.length && n === boxes.length) ? '取消全选' : '全选';
+  }
+
+  function renderImportList() {
+    ui.importList.textContent = '';
+    const has = importItems.length > 0;
+    ui.importSelectAll.hidden = !has;
+    ui.importConfirm.hidden = !has;
+    if (!has) return;
+    importItems.forEach((it, idx) => {
+      const row = el('label', 'imp-item');
+      const cb = el('input');
+      cb.type = 'checkbox';
+      cb.dataset.idx = String(idx);
+      cb.addEventListener('change', updateImportCount);
+      const main = el('div', 'imp-main');
+      main.appendChild(el('div', 'imp-title', it.title || '未命名'));
+      const metaText = [it.artists || '', it.duration ? fmtTime(it.duration) : ''].filter(Boolean).join(' · ');
+      if (metaText) main.appendChild(el('div', 'imp-meta', metaText));
+      row.appendChild(cb);
+      row.appendChild(main);
+      ui.importList.appendChild(row);
+    });
+    updateImportCount();
+  }
+
+  function submitImport(ev) {
+    if (ev) ev.preventDefault();
+    const url = ui.importUrl.value.trim();
+    if (!url) {
+      toast('请先粘贴歌单链接或歌单号');
+      return;
+    }
+    importReqId = makeRequestId();
+    importItems = [];
+    ui.importList.textContent = '';
+    ui.importStatus.textContent = '解析中…（由房主拉取歌单，较长的歌单可能要几秒）';
+    ui.importSelectAll.hidden = true;
+    ui.importConfirm.hidden = true;
+    trackRequest(importReqId, 'playlist', 30000, (rid) => {
+      if (importReqId !== rid) return;
+      importReqId = null;
+      ui.importStatus.textContent = '解析超时：房主可能不在房间，或歌单太大';
+    });
+    sendRaw({ type: 'playlist.request', requestId: importReqId, url });
+  }
+
+  function confirmImport() {
+    const selected = [];
+    ui.importList.querySelectorAll('input[type=checkbox]:checked').forEach((cb) => {
+      const it = importItems[Number(cb.dataset.idx)];
+      if (it) selected.push(it);
+    });
+    if (!selected.length) {
+      toast('请先勾选要导入的歌曲');
+      return;
+    }
+    const opId = makeOpId();
+    pendingOps.set(opId, { kind: 'import' });
+    if (!sendRaw({ type: 'queue.add', items: selected, place: 'tail', opId })) {
+      pendingOps.delete(opId);
+    }
+  }
+
+  // ---------- 大厅 / 房间操作 ----------
+  async function doCreate() {
+    const name = ui.nameInput.value.trim() || guestName();
+    ui.nameInput.value = name;
+    selfName = name;
+    reconnectAttempts = 0;
+    reconnecting = false;
+    try {
+      await connect();
+    } catch (e) {
+      ui.lobbyNote.textContent = String(e.message || e);
+      toast('连不上房间服务，请确认已开启联机听歌服务');
+      return;
+    }
+    sendRaw({ type: 'room.create', name });
+  }
+
+  async function doJoin() {
+    const code = ui.codeInput.value.trim().toUpperCase();
+    if (code.length !== 6) {
+      toast('请输入 6 位房间码');
+      ui.codeInput.focus();
+      return;
+    }
+    const name = ui.nameInput.value.trim() || guestName();
+    ui.nameInput.value = name;
+    selfName = name;
+    reconnectAttempts = 0;
+    reconnecting = false;
+    try {
+      await connect();
+    } catch (e) {
+      ui.lobbyNote.textContent = String(e.message || e);
+      toast('连不上房间服务，请确认已开启联机听歌服务');
+      return;
+    }
+    sendRaw({ type: 'room.join', code, name });
+  }
+
+  function inviteUrl() {
+    const url = new URL(location.href);
+    url.search = '';
+    url.hash = '';
+    if (room?.code) url.searchParams.set('code', room.code);
+    return url.toString();
+  }
+
+  async function copyInvite() {
+    const url = inviteUrl();
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(url);
+        toast('邀请链接已复制');
+        return;
+      }
+    } catch { /* 落到下面的兜底 */ }
+    try {
+      window.prompt('复制邀请链接发给朋友：', url);
+    } catch {
+      toast(url);
+    }
+  }
+
+  // ---------- 事件绑定 ----------
+  ui.createBtn.addEventListener('click', doCreate);
+  ui.joinBtn.addEventListener('click', doJoin);
+  ui.codeInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') doJoin(); });
+  ui.nameInput.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !ui.codeInput.value.trim()) doCreate(); });
+  ui.inviteBtn.addEventListener('click', copyInvite);
+
+  ui.listenPlayBtn?.addEventListener('click', async () => {
+    try {
+      await ui.partyAudio.play();
+      audioStarted = true;
+      setListenState('正在收听房主音频', false);
+    } catch {
+      toast('浏览器阻止了播放，请再点一次');
+    }
+  });
+  ui.listenMuteBtn?.addEventListener('click', () => {
+    if (!ui.partyAudio) return;
+    ui.partyAudio.muted = !ui.partyAudio.muted;
+    if (ui.listenMuteBtn) ui.listenMuteBtn.textContent = ui.partyAudio.muted ? '取消静音' : '静音';
+  });
+
+  ui.prevBtn?.addEventListener('click', () => sendRaw({ type: 'playback.prev', opId: makeOpId() }));
+  ui.nextBtn?.addEventListener('click', () => sendRaw({ type: 'playback.next', opId: makeOpId() }));
+  ui.playBtn?.addEventListener('click', () => sendRaw({ type: 'playback.toggle', opId: makeOpId() }));
+
+  ui.seekBar?.addEventListener('pointerdown', () => {
+    seeking = true;
+    seekStartValue = Number(ui.seekBar.value) || 0;
+  });
+  ui.seekBar?.addEventListener('input', () => {
+    seeking = true;
+    if (ui.seekCur) ui.seekCur.textContent = fmtTime(Number(ui.seekBar.value));
+  });
+  ui.seekBar?.addEventListener('change', () => {
+    const pos = Number(ui.seekBar.value) || 0;
+    seeking = false;
+    if (!room || !room.currentQueueId) return;
+    sendRaw({ type: 'playback.seek', position: pos, opId: makeOpId() });
+    applyPlaybackBase({ position: pos, duration: progressBase.duration, playing: !!(room && room.playing) });
+    updateProgressUi();
+  });
+  ui.seekBar?.addEventListener('pointerup', () => {
+    if (seeking && Number(ui.seekBar.value) === seekStartValue) seeking = false;
+  });
+
+  ui.queueBtn.addEventListener('click', () => {
+    const open = ui.queuePanel.hidden;
+    ui.queuePanel.hidden = !open;
+    if (open) ui.chatPanel.hidden = true;
+  });
+  ui.chatBtn.addEventListener('click', () => {
+    const open = ui.chatPanel.hidden;
+    ui.chatPanel.hidden = !open;
+    if (open) {
+      ui.queuePanel.hidden = true;
+      renderChat();
+      ui.chatList.scrollTop = ui.chatList.scrollHeight;
+    }
+  });
+  document.querySelectorAll('[data-close]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const panel = $(btn.getAttribute('data-close'));
+      if (panel) panel.hidden = true;
+    });
+  });
+  ui.leaveBtn.addEventListener('click', () => {
+    if (ws && ws.readyState === WebSocket.OPEN) sendRaw({ type: 'room.leave' });
+    resetToLobby();
+  });
+
+  ui.partySearchForm?.addEventListener('submit', doSearch);
+  ui.queueFilterInput?.addEventListener('input', () => {
+    queueFilter = ui.queueFilterInput.value || '';
+    if (room) renderQueue();
+  });
+  ui.queueImportBtn?.addEventListener('click', openImport);
+  ui.queueClearBtn?.addEventListener('click', () => {
+    if (!room?.queue?.items?.length) return;
+    if (window.confirm('清空整个播放队列？所有成员的队列都会被清空，当前播放也会停止。')) {
+      sendRaw({ type: 'queue.clear', opId: makeOpId() });
+    }
+  });
+
+  ui.importClose?.addEventListener('click', closeImport);
+  ui.importForm?.addEventListener('submit', submitImport);
+  ui.importSelectAll?.addEventListener('click', () => {
+    const boxes = [...ui.importList.querySelectorAll('input[type=checkbox]')];
+    const all = boxes.length && boxes.every((b) => b.checked);
+    boxes.forEach((b) => { b.checked = !all; });
+    updateImportCount();
+  });
+  ui.importConfirm?.addEventListener('click', confirmImport);
+  ui.importModal?.addEventListener('click', (e) => {
+    if (e.target === ui.importModal) closeImport();
+  });
+
+  ui.chatForm.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const text = ui.chatInput.value.trim();
+    if (!text) return;
+    if (!sendRaw({ type: 'chat.send', text })) return;
+    ui.chatInput.value = '';
+  });
+
+  window.__APP_PARTY = {
+    get connected() { return connected; },
+    get you() { return you; },
+    get room() { return room; },
+    lastPong: null,
+  };
+
+  const qName = params.get('name') || '';
+  const qCode = (params.get('code') || '').toUpperCase().slice(0, 6);
+  if (qName) ui.nameInput.value = qName;
+  if (qCode) ui.codeInput.value = qCode;
+  if (qCode && qName) setTimeout(() => ui.joinBtn.click(), 0);
+
+  setInterval(() => {
+    if (ws && ws.readyState === WebSocket.OPEN) sendRaw({ type: 'ping', t: Date.now() });
+  }, 15000);
+  setInterval(() => {
+    if (room) updateProgressUi();
+  }, 500);
+
+  window.addEventListener('beforeunload', () => {
+    try { if (ws) ws.close(); } catch { /* ignore */ }
+  });
+})();

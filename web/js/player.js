@@ -138,6 +138,96 @@ class Player {
     return this._analyser;
   }
 
+  /**
+   * 联机听歌(M1):旁挂一个 MediaStream 目的地用于房主抓流推流。
+   * 在 analyser 之后并联,原 analyser → destination 的监听链路不受影响;
+   * 须在用户手势内调用(内部走 _ensureGraph 创建/唤醒 AudioContext)。
+   */
+  async ensureCapture() {
+    await this._ensureGraph();
+    if (!this._ctx || !this._analyser) return null;
+    if (!this._captureDest) {
+      this._captureDest = this._ctx.createMediaStreamDestination();
+      this._analyser.connect(this._captureDest);
+    }
+    return this._captureDest.stream;
+  }
+
+  getCaptureStream() {
+    return this._captureDest ? this._captureDest.stream : null;
+  }
+
+  /** 关闭房间时断开抓流节点(不销毁 AudioContext,频谱链路照常) */
+  releaseCapture() {
+    if (this._captureDest) {
+      try { this._analyser && this._analyser.disconnect(this._captureDest); } catch { /* 已断开 */ }
+      this._captureDest = null;
+    }
+    return true;
+  }
+
+  /**
+   * 联机房间模式(M2):用房间队列(已解析 Song[],每首带 _rqid=房间 queueId)替换播放器队列。
+   *  - 同一首在播/暂停时只更新队列与下标,不打断音频;shouldPlay 控制暂停/继续
+   *  - 当前曲变化且 shouldPlay=false(暂停态切歌)时清掉旧 src,不自动出声
+   *  - index<0 / 空队列时停止音频,但不丢 queue(房间队列仍显示在队列页)
+   * 不改动 _playIndex/_ensureGraph,只复用 setQueue / 内部状态字段。
+   */
+  syncRoomQueue(songs, index, shouldPlay = false) {
+    const list = Array.isArray(songs) ? songs.slice() : [];
+    const i = Number.isInteger(index) && index >= 0 && index < list.length ? index : -1;
+    const stopAudio = () => {
+      this._token++;
+      this.audio.pause();
+      this._revokeLocalSrc();
+      try {
+        this.audio.removeAttribute('src');
+        this.audio.load();
+      } catch { /* ignore */ }
+    };
+    if (!list.length) {
+      this.clear();
+      return;
+    }
+    if (i < 0) {
+      if (!this.audio.paused || this.audio.src) stopAudio();
+      this.queue = list;
+      this.index = -1;
+      this._setState('idle');
+      this._emit('songchange', { song: null, index: -1 });
+      this._emit('queuechange', { queue: this.queue, index: -1 });
+      return;
+    }
+    const cur = this.getCurrent();
+    const curId = cur && cur._rqid;
+    const tgtId = list[i]._rqid;
+    if (curId && curId === tgtId && this.audio.src) {
+      this.queue = list;
+      this.index = i;
+      this._emit('queuechange', { queue: this.queue, index: i });
+      if (shouldPlay) {
+        if (this.audio.paused) {
+          this._ensureGraph();
+          this.audio.play().catch(() => {});
+        }
+      } else if (!this.audio.paused) {
+        this.audio.pause();
+      }
+      return;
+    }
+    if (shouldPlay) {
+      this.setQueue(list, i); // 走完整取链 → 播放
+      return;
+    }
+    // 暂停态切到另一首:只落位不加载音源,等 play 时再取链
+    stopAudio();
+    this.queue = list;
+    this.index = i;
+    this._setState('paused');
+    this._emit('songchange', { song: this.getCurrent(), index: i });
+    this._emit('queuechange', { queue: this.queue, index: i });
+  }
+
   /** 内存优化:窗口隐藏且确定不会出声时才挂起 Web Audio 释放音频线程。
    *  ⚠️ 只在 paused/idle/error 挂起。resolving/loading 也会出声:切屏瞬间还在等取链,
    *  等取链回来 _tryUrls 会 play(),此时上下文若已挂起,播放被吞 → 「点歌后立刻切屏就不播」

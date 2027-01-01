@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RE:KG · 一起听</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">RE<span>:</span>KG <em>一起听</em></div>
+    <div class="top-room" id="roomBar" hidden>
+      <button class="btn" id="inviteBtn" type="button">邀请</button>
+      <span class="room-name" id="roomName"></span>
+      <span class="room-code" id="roomCode"></span>
+    </div>
+    <div class="top-right">
+      <span class="pill" id="memberCount">未加入</span>
+      <span class="pill" id="connState">离线</span>
+    </div>
+  </header>
+  <main class="lobby" id="lobby">
+    <section class="lobby-card">
+      <div class="lobby-kicker">联机听歌 · 房间</div>
+      <h1>一起听</h1>
+      <p class="lobby-sub">房主解析并播放，房间内所有人同步收听。房间上限 8 人，队列 100 首，仅文字聊天。</p>
+      <label class="field">
+        <span>昵称</span>
+        <input id="nameInput" maxlength="24" placeholder="游客" autocomplete="off">
+      </label>
+      <div class="lobby-actions">
+        <button class="btn primary" id="createBtn" type="button">创建房间</button>
+      </div>
+      <div class="lobby-sep"><span>或者加入已有房间</span></div>
+      <div class="join-row">
+        <input id="codeInput" maxlength="6" placeholder="6 位房间码" autocomplete="off" spellcheck="false">
+        <button class="btn" id="joinBtn" type="button">加入</button>
+      </div>
+      <div class="lobby-note" id="lobbyNote"></div>
+    </section>
+  </main>
+  <main class="room" id="roomView" hidden>
+    <div class="listenbar" id="listenBar" hidden>
+      <span class="listen-dot" id="listenDot"></span>
+      <span class="listen-text" id="listenText">正在收听房主音频</span>
+      <button class="btn" id="listenPlayBtn" type="button" hidden>点击开始收听</button>
+      <button class="btn" id="listenMuteBtn" type="button" hidden>静音</button>
+    </div>
+    <section class="stage" id="stage">
+      <div class="stage-empty" id="stageEmpty">
+        <div class="stage-badge">一起听</div>
+        <div class="stage-hint" id="stageHint">等待房主播放…</div>
+      </div>
+      <div class="nowplaying" id="nowPlaying" hidden>
+        <img class="cover" id="cover" alt="" hidden>
+        <div class="cover-placeholder" id="coverPlaceholder">♫</div>
+        <div class="np-meta">
+          <div class="np-title" id="npTitle"></div>
+          <div class="np-artist" id="npArtist"></div>
+          <div class="np-lyrics" id="npLyrics"></div>
+        </div>
+      </div>
+    </section>
+    <div class="transport" id="transport">
+      <button class="btn" id="prevBtn" type="button">上一首</button>
+      <button class="btn primary" id="playBtn" type="button">播放</button>
+      <button class="btn" id="nextBtn" type="button">下一首</button>
+      <span class="transport-hint" id="transportHint"></span>
+    </div>
+    <div class="seekbar" id="seekRow">
+      <span class="seek-time" id="seekCur">0:00</span>
+      <input type="range" id="seekBar" min="0" max="1" step="1" value="0">
+      <span class="seek-time" id="seekDur">0:00</span>
+    </div>
+    <section class="seats" id="seats"></section>
+  </main>
+  <footer class="bottombar" id="roomBarBottom" hidden>
+    <button class="btn" id="queueBtn" type="button">队列</button>
+    <button class="btn" id="chatBtn" type="button">聊天</button>
+    <button class="btn ghost" id="leaveBtn" type="button">离开</button>
+  </footer>
+  <aside class="panel" id="queuePanel" hidden>
+    <div class="panel-head">
+      <span>播放队列 <em id="queueRev"></em></span>
+      <button class="icon" type="button" data-close="queuePanel" aria-label="关闭队列">×</button>
+    </div>
+    <div class="queue-tools">
+      <button class="btn" id="queueImportBtn" type="button">导入歌单</button>
+      <button class="btn ghost" id="queueClearBtn" type="button">清空</button>
+    </div>
+    <form class="panel-foot search-form" id="partySearchForm" autocomplete="off">
+      <input id="partySearchInput" maxlength="100" placeholder="搜索歌曲 / 歌手（房主代理）" autocomplete="off">
+      <button class="btn primary" type="submit">搜索</button>
+    </form>
+    <div class="search-results" id="searchResults" hidden></div>
+    <div class="queue-filter">
+      <input id="queueFilterInput" type="search" maxlength="100" placeholder="在队列中搜索歌曲 / 歌手" autocomplete="off">
+    </div>
+    <div class="panel-tip">所有人可添加 / 删除 / 排序 / 点播；限 100 首，每人每秒 1 次队列操作；点击歌曲直接播放（Shift+点击搜索结果 → 加到队尾）。</div>
+    <div class="panel-body" id="queueList"></div>
+  </aside>
+  <aside class="panel" id="chatPanel" hidden>
+    <div class="panel-head">
+      <span>房间聊天</span>
+      <button class="icon" type="button" data-close="chatPanel" aria-label="关闭聊天">×</button>
+    </div>
+    <div class="panel-body" id="chatList"></div>
+    <form class="panel-foot" id="chatForm" autocomplete="off">
+      <input id="chatInput" maxlength="500" placeholder="说点什么…" autocomplete="off">
+      <button class="btn primary" type="submit">发送</button>
+    </form>
+  </aside>
+  <div class="modal-mask" id="importModal" hidden>
+    <div class="modal-box">
+      <div class="modal-head">
+        <span>导入歌单</span>
+        <button class="icon" id="importClose" type="button" aria-label="关闭导入">×</button>
+      </div>
+      <div class="modal-tip">粘贴歌单分享链接（酷狗 / 网易云 / QQ），由房主解析后勾选歌曲，默认插到队尾。</div>
+      <form class="modal-row" id="importForm" autocomplete="off">
+        <input id="importUrl" maxlength="500" placeholder="歌单链接或歌单号" autocomplete="off">
+        <button class="btn primary" type="submit">解析</button>
+      </form>
+      <div class="modal-status" id="importStatus"></div>
+      <div class="modal-list" id="importList"></div>
+      <div class="modal-actions">
+        <button class="btn" id="importSelectAll" type="button" hidden>全选</button>
+        <button class="btn primary" id="importConfirm" type="button" hidden>导入选中</button>
+      </div>
+    </div>
+  </div>
+  <div class="toast" id="toast" hidden></div>
+  <audio id="partyAudio" autoplay playsinline></audio>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>

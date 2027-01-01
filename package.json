@@ -1,7 +1,7 @@
 {
   "name": "star-music",
   "productName": "REKG",
-  "version": "1.2.7",
+  "version": "1.2.8",
   "private": true,
   "description": "RE:KG - 可视化音乐播放器(酷狗/网易云/QQ音乐数据源,仅供学习交流)",
   "author": "vmp",
@@ -9,10 +9,12 @@
   "scripts": {
     "gen:icon": "node scripts/gen_icon.js",
     "stage": "node scripts/stage-app.js",
+    "prepare:cloudflared": "node scripts/prepare-cloudflared.js",
     "start:electron": "electron .",
     "electron:debug": "set ELECTRON_DISABLE_SECURITY_WARNINGS=1&& electron . --remote-debugging-port=9229",
-    "dist": "node scripts/stage-app.js && electron-builder --win",
-    "test": "node scripts/cdp_test.js"
+    "dist": "node scripts/stage-app.js && node scripts/prepare-cloudflared.js && electron-builder --win",
+    "test": "node scripts/cdp_test.js",
+    "party:test": "node scripts/party_test.js"
   },
   "devDependencies": {
     "electron": "43.4.0",
@@ -31,12 +33,20 @@
       "electron/**/*",
       "server.js",
       "web/**/*",
+      "party/**/*",
       "!**/*.map"
     ],
     "extraResources": [
       {
         "from": "build/staging",
         "to": "staging",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "tools/cloudflared",
+        "to": "cloudflared",
         "filter": [
           "**/*"
         ]

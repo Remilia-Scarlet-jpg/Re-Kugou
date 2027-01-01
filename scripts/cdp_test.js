@@ -4165,6 +4165,84 @@ async function newTarget() {
       await ev("localStorage.removeItem('vmp.dlPosPresets.v1')");
     });
 
+    // S61 联机听歌 M0:设置开关 → 独立服务启停 → 房间页可达 → 房间协议
+    await step('S61', async () => {
+      const ui61 = await ev(`(()=>{const cb=document.getElementById('set-party-enabled');
+        const sel=document.getElementById('set-party-mode');
+        const open=document.getElementById('set-party-open');
+        return { cb:!!cb, mode:!!sel, open:!!open,
+          hostStart:!!document.getElementById('set-party-host-start'),
+          hostStop:!!document.getElementById('set-party-host-stop'),
+          room:!!document.getElementById('set-party-room'),
+          copy:!!document.getElementById('set-party-copy-invite'),
+          publicUrl:!!document.getElementById('set-party-public'),
+          tunnelAuto:!!document.getElementById('set-party-tunnel-auto'),
+          tunnelStart:!!document.getElementById('set-party-tunnel-start'),
+          tunnelState:!!document.getElementById('set-party-tunnel-state') };})()`);
+      check('S61 联机听歌:设置页有开关 / 监听模式 / 打开按钮', ui61?.cb && ui61?.mode && ui61?.open, JSON.stringify(ui61));
+      check('S61 联机听歌:有建房 / 结束房间 / 复制邀请链接控件',
+        ui61?.hostStart && ui61?.hostStop && ui61?.room && ui61?.copy, JSON.stringify(ui61));
+      check('S61 联机听歌:有公网地址输入框(隧道 / 常驻 Server)', ui61?.publicUrl === true, JSON.stringify(ui61));
+      check('S61 联机听歌:有自动隧道开关 / 启动按钮 / 状态行',
+        ui61?.tunnelAuto && ui61?.tunnelStart && ui61?.tunnelState, JSON.stringify(ui61));
+      const csp61 = await ev("document.querySelector('meta[http-equiv=\\\"Content-Security-Policy\\\"]')?.content || ''");
+      check('S61 联机听歌:CSP connect-src 放行 ws://127.0.0.1:3006', String(csp61).includes('ws://127.0.0.1:3006'));
+      const st0 = await ev("fetch('/api/party/status').then(r=>r.json())");
+      check('S61 联机听歌:默认关闭且未监听', st0?.ok === true && st0.running === false, JSON.stringify(st0));
+      await ev("(()=>{const cb=document.getElementById('set-party-enabled'); cb.checked=true; cb.dispatchEvent(new Event('change',{bubbles:true})); return true;})()");
+      const on61 = await poll("window.__APP_PARTY && window.__APP_PARTY.running === true", 6000);
+      const stOn = await ev("fetch('/api/party/status').then(r=>r.json())");
+      check('S61 联机听歌:开关开启 → 服务运行在 :3006', on61 && stOn?.running === true && stOn.port === 3006, JSON.stringify(stOn));
+      await ev("document.getElementById('set-party-host-start').click(), true");
+      const hostOn61 = await poll("window.__APP_PARTY_HOST && window.__APP_PARTY_HOST.active === true && /^[A-Z2-9]{6}$/.test(window.__APP_PARTY_HOST.code || '')", 8000);
+      check('S61 联机听歌:房主建房走通(创建房间)', hostOn61, await ev('JSON.stringify(window.__APP_PARTY_HOST || null)'));
+      await ev("document.getElementById('set-party-host-stop').click(), true");
+      check('S61 联机听歌:结束房间', await poll("window.__APP_PARTY_HOST && window.__APP_PARTY_HOST.active === false", 4000));
+      let home61 = null;
+      try { const r = await fetch('http://127.0.0.1:3006/'); home61 = r.ok ? await r.text() : null; } catch {}
+      check('S61 联机听歌:房间页可访问', !!home61 && home61.includes('一起听'), home61 ? `${home61.length} bytes` : 'no response');
+      let room61 = null;
+      try {
+        const mk = () => new Promise((res, rej) => {
+          const w = new WebSocket('ws://127.0.0.1:3006/ws');
+          w.addEventListener('open', () => res(w), { once: true });
+          w.addEventListener('error', () => rej(new Error('ws connect failed')), { once: true });
+        });
+        const waitMsg = (w, type, pred) => new Promise((res, rej) => {
+          const timer = setTimeout(() => { w.removeEventListener('message', onMsg); rej(new Error('timeout ' + type)); }, 4000);
+          function onMsg(e) {
+            let m; try { m = JSON.parse(String(e.data)); } catch { return; }
+            if (m.type === type && (!pred || pred(m))) { clearTimeout(timer); w.removeEventListener('message', onMsg); res(m); }
+          }
+          w.addEventListener('message', onMsg);
+        });
+        const a = await mk();
+        const b = await mk();
+        a.send(JSON.stringify({ type: 'room.create', name: '测试房主' }));
+        const sa = await waitMsg(a, 'room.state');
+        b.send(JSON.stringify({ type: 'room.join', code: sa.room.code, name: '测试听众' }));
+        const sb = await waitMsg(b, 'room.state');
+        a.send(JSON.stringify({ type: 'queue.add', opId: 's61a', canonical: { title: '联机测试曲', artists: '测试歌手' } }));
+        const qa = await waitMsg(a, 'room.state', (m) => m.room.queue.items.length === 1);
+        b.send(JSON.stringify({ type: 'queue.remove', opId: 's61b', queueId: qa.room.queue.items[0].queueId }));
+        await waitMsg(b, 'room.state', (m) => m.room.queue.items.length === 0);
+        room61 = { ok: true, code: sa.room.code, members: sb.room.members.length };
+        try { a.close(); b.close(); } catch {}
+      } catch (e) {
+        room61 = { ok: false, error: e.message };
+      }
+      check('S61 联机听歌:建房 / 加入 / 队列增删协议通畅',
+        room61?.ok === true && room61.members === 2 && /^[A-Z2-9]{6}$/.test(room61.code || ''), JSON.stringify(room61));
+      await ev("(()=>{const cb=document.getElementById('set-party-enabled'); cb.checked=false; cb.dispatchEvent(new Event('change',{bubbles:true})); return true;})()");
+      const off61 = await poll("window.__APP_PARTY && window.__APP_PARTY.running === false", 6000);
+      const stOff = await ev("fetch('/api/party/status').then(r=>r.json())");
+      check('S61 联机听歌:关闭开关 → 服务停止', off61 && stOff?.running === false, JSON.stringify(stOff));
+      await sleep(400);
+      let closed61 = false;
+      try { await fetch('http://127.0.0.1:3006/'); } catch { closed61 = true; }
+      check('S61 联机听歌:关闭后端口 3006 释放', closed61);
+    });
+
     // S9 控制台/异常审计(始终执行,环境噪声豁免见 isEnvNoise)
     const errs = [...cdp.exceptions, ...cdp.consoleErrors].filter((e) => !isEnvNoise(e));
     check('S9 全程无未捕获异常/控制台报错', errs.length === 0, errs.slice(0, 3).join(' | '));

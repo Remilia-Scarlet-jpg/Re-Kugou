@@ -1,0 +1,455 @@
+/**
+ * RE:KG 联机听歌(M0)协议测试 —— 零依赖(Node ≥22 自带 WebSocket / fetch)
+ *
+ * 覆盖:房间创建 / 加入 / 满员、聊天、共享队列(全员加删)、1 秒 1 次限速、
+ *       队列上限、房主解析权限、信令中继、房主转移、独立入口启停与端口释放。
+ * 用法:node scripts/party_test.js
+ */
+'use strict';
+
+const { spawn } = require('node:child_process');
+const path = require('node:path');
+const { createPartyService } = require('../party/service.js');
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let total = 0;
+let failed = 0;
+
+function check(name, ok, detail = '') {
+  total += 1;
+  if (!ok) failed += 1;
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${ok || !detail ? '' : '  -- ' + detail}`);
+}
+
+function makeClient(url) {
+  const ws = new WebSocket(url);
+  const inbox = [];
+  const waiters = [];
+  ws.addEventListener('message', (ev) => {
+    let msg;
+    try { msg = JSON.parse(String(ev.data)); } catch { return; }
+    for (let i = 0; i < waiters.length; i += 1) {
+      if (waiters[i].pred(msg)) {
+        const w = waiters.splice(i, 1)[0];
+        clearTimeout(w.timer);
+        w.resolve(msg);
+        return;
+      }
+    }
+    inbox.push(msg);
+  });
+  return {
+    ws,
+    open: () => new Promise((resolve, reject) => {
+      if (ws.readyState === WebSocket.OPEN) return resolve();
+      const t = setTimeout(() => reject(new Error('ws open timeout')), 4000);
+      ws.addEventListener('open', () => { clearTimeout(t); resolve(); }, { once: true });
+      ws.addEventListener('error', () => { clearTimeout(t); reject(new Error('ws connect error')); }, { once: true });
+    }),
+    send: (obj) => ws.send(JSON.stringify(obj)),
+    wait: (pred, ms = 4000, label = 'message') => new Promise((resolve, reject) => {
+      for (let i = 0; i < inbox.length; i += 1) {
+        if (pred(inbox[i])) { resolve(inbox.splice(i, 1)[0]); return; }
+      }
+      const entry = { pred, resolve, timer: null };
+      entry.timer = setTimeout(() => {
+        const idx = waiters.indexOf(entry);
+        if (idx >= 0) waiters.splice(idx, 1);
+        reject(new Error('timeout waiting ' + label));
+      }, ms);
+      waiters.push(entry);
+    }),
+    drain: () => { inbox.length = 0; },
+    close: () => { try { ws.close(); } catch { /* ignore */ } },
+  };
+}
+
+async function testProtocol() {
+  const port = 3196;
+  const svc = createPartyService({ port, host: '127.0.0.1' });
+  try {
+    await svc.start();
+  } catch (e) {
+    check('协议测试:服务启动', false, e.message);
+    return;
+  }
+  const A = makeClient(`ws://127.0.0.1:${port}/ws`);
+  const B = makeClient(`ws://127.0.0.1:${port}/ws`);
+  try {
+    await Promise.all([A.open(), B.open()]);
+    const health = await (await fetch(`http://127.0.0.1:${port}/api/party/health`)).json();
+    check('服务健康:health 200', health.ok === true && health.service === 'rekg-party');
+    const home = await (await fetch(`http://127.0.0.1:${port}/`)).text();
+    check('房间页:首页含「一起听」', home.includes('一起听'));
+
+    A.send({ type: 'room.create', name: '房主' });
+    const sA = await A.wait((m) => m.type === 'room.state' && m.you, 4000, 'create state');
+    check('建房:返回 room.state 且 you.isHost',
+      sA.you.isHost === true && /^[A-Z2-9]{6}$/.test(sA.room.code), JSON.stringify(sA.you));
+    check('默认上限:8 人 / 队列 100',
+      sA.room.maxMembers === 8 && sA.room.maxQueue === 100 && sA.room.queue.items.length === 0,
+      JSON.stringify({ m: sA.room.maxMembers, q: sA.room.maxQueue }));
+    const code = sA.room.code;
+
+    B.send({ type: 'room.join', code, name: '听众' });
+    const sB = await B.wait((m) => m.type === 'room.state' && m.you, 4000, 'join state');
+    const sA2 = await A.wait((m) => m.type === 'room.state' && m.room.members.length === 2, 4000, 'member broadcast');
+    check('加入:成员 2 人 / 房主不变 / you 正确',
+      sB.room.members.length === 2 && sB.room.hostId === sA.you.id && sB.you.isHost === false && sA2.room.members.length === 2);
+
+    B.send({ type: 'chat.send', text: '大家好' });
+    const chat = await A.wait((m) => m.type === 'chat.new', 4000, 'chat broadcast');
+    check('聊天:广播到房间且带昵称', chat.message?.text === '大家好' && chat.message?.name === '听众');
+
+    A.send({ type: 'queue.add', opId: 'a1', canonical: { title: '测试歌曲', artists: '测试歌手', duration: 200 } });
+    const qA = await A.wait((m) => m.type === 'room.state' && m.room.queue.items.length === 1, 4000, 'queue add');
+    const first = qA.room.queue.items[0];
+    check('队列:房主添加 → pending',
+      first.status === 'pending' && first.canonical.title === '测试歌曲' && first.addedBy?.name === '房主');
+
+    B.send({ type: 'queue.add', opId: 'b1', canonical: { title: '第二首', artists: '某人' } });
+    const qB = await B.wait((m) => m.type === 'room.state' && m.room.queue.items.length === 2, 4000, 'audience add');
+    check('队列:听众也能添加', qB.room.queue.items.some((it) => it.addedBy?.name === '听众'));
+
+    B.send({ type: 'queue.remove', opId: 'b2', queueId: first.queueId });
+    const rej = await B.wait((m) => m.type === 'queue.reject', 4000, 'rate limit reject');
+    check('限速:1 秒内第二次队列操作被拒', rej.reason === 'rate_limited' && rej.opId === 'b2');
+
+    await sleep(1100);
+    B.send({ type: 'queue.remove', opId: 'b3', queueId: first.queueId });
+    const afterRemove = await A.wait(
+      (m) => m.type === 'room.state' && !m.room.queue.items.some((it) => it.queueId === first.queueId),
+      4000, 'queue remove');
+    check('队列:听众可删房主加的曲目', afterRemove.room.queue.items.length === 1);
+    const remain = afterRemove.room.queue.items[0];
+
+    B.send({ type: 'queue.resolve', queueId: remain.queueId, status: 'ready', source: 'netease', songId: '123' });
+    const rejF = await B.wait((m) => m.type === 'queue.reject' && m.reason === 'forbidden', 4000, 'forbidden resolve');
+    check('队列:非房主解析被拒(forbidden)', rejF.reason === 'forbidden');
+
+    A.send({ type: 'queue.resolve', queueId: remain.queueId, status: 'ready', source: 'netease', songId: '123' });
+    const resolved = await A.wait(
+      (m) => m.type === 'room.state' && m.room.queue.items[0]?.status === 'ready', 4000, 'resolved');
+    check('队列:房主解析 ready 带 source/songId',
+      resolved.room.queue.items[0].source === 'netease' && resolved.room.queue.items[0].songId === '123');
+
+    B.send({ type: 'signal', to: sA.you.id, data: { hello: 1 } });
+    const sig = await A.wait((m) => m.type === 'signal', 4000, 'signal relay');
+    check('信令:中继给目标成员', sig.from === sB.you.id && sig.data?.hello === 1);
+
+    B.send({ type: 'ping', t: 123 });
+    const pong = await B.wait((m) => m.type === 'pong', 4000, 'pong');
+    check('时钟:ping → pong 带 serverTs', pong.t === 123 && typeof pong.serverTs === 'number');
+
+    // 播放元数据(M1:房主广播当前曲目与播放态)
+    B.send({ type: 'playback.update', playback: { title: '越权', playing: true } });
+    const pbForbidden = await B.wait((m) => m.type === 'error' && m.code === 'forbidden', 4000, 'playback forbidden');
+    check('播放:非房主 playback.update 被拒', pbForbidden.code === 'forbidden');
+    A.send({ type: 'playback.update', playback: { title: '测试歌曲', artists: '测试歌手', duration: 200, position: 12, playing: true, source: 'netease' } });
+    const pbA = await A.wait((m) => m.type === 'playback.update', 4000, 'playback broadcast');
+    check('播放:房主广播 playback.update(元数据 / 状态 / 来源)',
+      pbA.playback?.title === '测试歌曲' && pbA.playback?.playing === true && pbA.playback?.source === 'netease');
+    const pbB = await B.wait((m) => m.type === 'playback.update', 4000, 'playback to member');
+    check('播放:成员收到 playback.update', pbB.playback?.title === '测试歌曲');
+    const C = makeClient(`ws://127.0.0.1:${port}/ws`);
+    await C.open();
+    C.send({ type: 'room.join', code, name: '晚到' });
+    const sC = await C.wait((m) => m.type === 'room.state' && m.you, 4000, 'late join');
+    check('播放:晚加入者 room.state 带 playback', sC.room.playback?.title === '测试歌曲' && sC.room.playback?.playing === true);
+    C.close();
+
+    A.close();
+    const afterHostLeave = await B.wait(
+      (m) => m.type === 'room.state' && m.room.hostId === sB.you.id, 4000, 'host transfer');
+    check('房主离开:自动转移给下一位', afterHostLeave.room.hostId === sB.you.id && afterHostLeave.you.isHost === true);
+    check('播放:房主离开后 playback 清空', afterHostLeave.room.playback === null);
+  } catch (e) {
+    check('协议测试:执行异常', false, e.message);
+  } finally {
+    A.close();
+    B.close();
+    await sleep(100);
+    await svc.stop();
+  }
+  check('服务停止:状态 running=false', svc.status().running === false);
+  let closed = false;
+  try { await fetch(`http://127.0.0.1:${port}/`); } catch { closed = true; }
+  check('服务停止:端口释放', closed);
+}
+
+async function testQueueOps() {
+  const port = 3195;
+  const svc = createPartyService({ port, host: '127.0.0.1', maxQueue: 5, queueCooldownMs: 0 });
+  try {
+    await svc.start();
+  } catch (e) {
+    check('队列操作测试:服务启动', false, e.message);
+    return;
+  }
+  const H = makeClient(`ws://127.0.0.1:${port}/ws`);
+  const M = makeClient(`ws://127.0.0.1:${port}/ws`);
+  try {
+    await Promise.all([H.open(), M.open()]);
+    H.send({ type: 'room.create', name: '房主' });
+    const sH = await H.wait((m) => m.type === 'room.state' && m.you, 4000, 'create');
+    const code = sH.room.code;
+    M.send({ type: 'room.join', code, name: '成员' });
+    const sM = await M.wait((m) => m.type === 'room.state' && m.you, 4000, 'join');
+    await H.wait((m) => m.type === 'room.state' && m.room.members.length === 2, 4000, 'join host');
+    check('队列:进房默认无播放(空队列 / current=null / playing=false)',
+      sH.room.queue.items.length === 0 && sH.room.currentQueueId === null && sH.room.playing === false);
+
+    M.drain();
+    M.send({ type: 'queue.add', opId: 'batch1', place: 'tail', items: [{ title: 'A' }, { title: 'B' }, { title: 'C' }] });
+    const batchAck = await M.wait((m) => m.type === 'queue.added' && m.opId === 'batch1', 4000, 'batch ack');
+    const stQ = await M.wait((m) => m.type === 'room.state' && m.room.queue.items.length === 3, 4000, 'batch state');
+    const ids = stQ.room.queue.items.map((it) => it.queueId);
+    check('队列:批量添加(队尾)+ queue.added 回执',
+      batchAck.added === 3 && batchAck.dropped === 0 && batchAck.place === 'tail');
+    check('队列:批量保持顺序且 pending', stQ.room.queue.items.map((it) => it.canonical.title).join(',') === 'A,B,C'
+      && stQ.room.queue.items.every((it) => it.status === 'pending'));
+
+    M.drain();
+    M.send({ type: 'queue.play', queueId: ids[1], opId: 'p1' });
+    const stPlay = await M.wait((m) => m.type === 'room.state' && m.room.currentQueueId === ids[1], 4000, 'play');
+    check('播放:成员可直接点播(queue.play)', stPlay.room.currentQueueId === ids[1] && stPlay.room.playing === true);
+
+    M.drain();
+    M.send({ type: 'queue.add', opId: 'addD', canonical: { title: 'D' } });
+    await M.wait((m) => m.type === 'queue.added' && m.opId === 'addD', 4000, 'addD ack');
+    const stNext = await M.wait((m) => m.type === 'room.state' && m.room.queue.items.length === 4, 4000, 'addD state');
+    check('队列:搜索点歌默认插到当前曲之后', stNext.room.queue.items.map((it) => it.canonical.title).join(',') === 'A,B,D,C');
+    const dId = stNext.room.queue.items[2].queueId;
+
+    M.drain();
+    M.send({ type: 'queue.move', queueId: dId, where: 'top', opId: 'mv1' });
+    const stTop = await M.wait((m) => m.type === 'room.state' && m.room.queue.items[0]?.canonical.title === 'D', 4000, 'move top');
+    check('队列:置顶', stTop.room.queue.items.map((it) => it.canonical.title).join(',') === 'D,A,B,C');
+    M.drain();
+    M.send({ type: 'queue.move', queueId: dId, where: 'bottom', opId: 'mv2' });
+    const stBottom = await M.wait((m) => m.type === 'room.state' && m.room.queue.items[3]?.canonical.title === 'D', 4000, 'move bottom');
+    check('队列:置底', stBottom.room.queue.items.map((it) => it.canonical.title).join(',') === 'A,B,C,D');
+    M.drain();
+    M.send({ type: 'queue.move', queueId: dId, toIndex: 1, opId: 'mv3' });
+    const stMove = await M.wait((m) => m.type === 'room.state' && m.room.queue.items[1]?.canonical.title === 'D', 4000, 'move index');
+    check('队列:拖拽重排(toIndex)', stMove.room.queue.items.map((it) => it.canonical.title).join(',') === 'A,D,B,C');
+
+    M.drain();
+    M.send({ type: 'playback.toggle', opId: 'tg1' });
+    const stPause = await M.wait((m) => m.type === 'room.state' && m.room.playing === false, 4000, 'pause');
+    check('播放:成员可暂停', stPause.room.playing === false && stPause.room.currentQueueId === ids[1]);
+    M.send({ type: 'playback.toggle', opId: 'tg2' });
+    const stResume = await M.wait((m) => m.type === 'room.state' && m.room.playing === true, 4000, 'resume');
+    check('播放:成员可继续播放', stResume.room.playing === true);
+    M.drain();
+    M.send({ type: 'playback.next', opId: 'nx1' });
+    const stNextTrack = await M.wait((m) => m.type === 'room.state' && m.room.currentQueueId === ids[2], 4000, 'next');
+    check('播放:下一首(成员可切歌)', stNextTrack.room.currentQueueId === ids[2] && stNextTrack.room.playing === true);
+    M.drain();
+    M.send({ type: 'playback.prev', opId: 'pv1' });
+    const stPrev = await M.wait((m) => m.type === 'room.state' && m.room.currentQueueId === ids[1], 4000, 'prev');
+    check('播放:上一首', stPrev.room.currentQueueId === ids[1]);
+
+    M.drain();
+    M.send({ type: 'queue.remove', queueId: ids[1], opId: 'rmc' });
+    const stRmCur = await M.wait((m) => m.type === 'room.state' && !m.room.queue.items.some((it) => it.queueId === ids[1]), 4000, 'remove current');
+    check('队列:允许删当前曲并自动接下一首', stRmCur.room.currentQueueId === ids[2] && stRmCur.room.playing === true,
+      JSON.stringify({ cur: stRmCur.room.currentQueueId, playing: stRmCur.room.playing }));
+
+    M.drain();
+    M.send({ type: 'queue.clear', opId: 'clr' });
+    const stClear = await M.wait((m) => m.type === 'room.state' && m.room.queue.items.length === 0, 4000, 'clear');
+    check('队列:清空后无当前曲、停止播放', stClear.room.currentQueueId === null && stClear.room.playing === false);
+
+    M.drain(); H.drain();
+    M.send({ type: 'search.request', requestId: 'sq1', query: '晴天' });
+    const srReq = await H.wait((m) => m.type === 'search.request', 4000, 'search relay');
+    check('搜索:请求转给房主(带 from / requestId / query)',
+      srReq.from === sM.you.id && srReq.requestId === 'sq1' && srReq.query === '晴天');
+    M.send({ type: 'search.result', to: sM.you.id, requestId: 'sq1', items: [{ title: '越权' }] });
+    const srForbidden = await M.wait((m) => m.type === 'error' && m.code === 'forbidden', 4000, 'search forbidden');
+    check('搜索:非房主回传结果被拒', srForbidden.code === 'forbidden');
+    H.send({ type: 'search.result', to: sM.you.id, requestId: 'sq1', items: [{ title: '晴天', artists: '周杰伦', source: 'netease', songId: '186016', duration: 269 }] });
+    const srRes = await M.wait((m) => m.type === 'search.result', 4000, 'search result');
+    check('搜索:房主回传结果并保留平台线索',
+      srRes.requestId === 'sq1' && srRes.items?.[0]?.title === '晴天' && srRes.items[0].source === 'netease' && srRes.items[0].songId === '186016');
+
+    M.drain(); H.drain();
+    M.send({ type: 'playlist.request', requestId: 'pl1', url: 'https://music.163.com/playlist?id=1' });
+    const plReq = await H.wait((m) => m.type === 'playlist.request', 4000, 'playlist relay');
+    check('歌单:请求转给房主', plReq.from === sM.you.id && plReq.requestId === 'pl1' && plReq.url.includes('music.163.com'));
+    H.send({ type: 'playlist.result', to: sM.you.id, requestId: 'pl1', name: '测试歌单', total: 2, truncated: false, error: '', items: [{ title: '歌1' }, { title: '歌2' }] });
+    const plRes = await M.wait((m) => m.type === 'playlist.result', 4000, 'playlist result');
+    check('歌单:房主回传歌单曲目', plRes.requestId === 'pl1' && plRes.name === '测试歌单' && plRes.items?.length === 2 && plRes.total === 2);
+
+    M.drain();
+    M.send({ type: 'queue.add', opId: 'cap1', place: 'tail', items: [{ title: 'x1' }, { title: 'x2' }, { title: 'x3' }, { title: 'x4' }, { title: 'x5' }, { title: 'x6' }] });
+    const capAck = await M.wait((m) => m.type === 'queue.added' && m.opId === 'cap1', 4000, 'cap ack');
+    check('队列:批量超过上限时截断并回报 dropped', capAck.added === 5 && capAck.dropped === 1, JSON.stringify(capAck));
+    M.send({ type: 'queue.add', opId: 'cap2', canonical: { title: 'overflow' } });
+    const capRej = await M.wait((m) => m.type === 'queue.reject' && m.opId === 'cap2', 4000, 'cap reject');
+    check('队列:满后新添加被拒(queue_full)', capRej.reason === 'queue_full');
+  } catch (e) {
+    check('队列操作测试:执行异常', false, e.message);
+  } finally {
+    H.close();
+    M.close();
+    await sleep(100);
+    await svc.stop();
+  }
+}
+
+async function testLimits() {
+  const port = 3197;
+  const svc = createPartyService({ port, host: '127.0.0.1', maxMembers: 2, maxQueue: 2, queueCooldownMs: 0 });
+  try {
+    await svc.start();
+  } catch (e) {
+    check('限额测试:服务启动', false, e.message);
+    return;
+  }
+  const clients = [];
+  try {
+    const C = makeClient(`ws://127.0.0.1:${port}/ws`);
+    const D = makeClient(`ws://127.0.0.1:${port}/ws`);
+    const E = makeClient(`ws://127.0.0.1:${port}/ws`);
+    clients.push(C, D, E);
+    await Promise.all([C.open(), D.open(), E.open()]);
+    C.send({ type: 'room.create', name: '房主' });
+    const sc = await C.wait((m) => m.type === 'room.state', 4000, 'create');
+    const code = sc.room.code;
+    D.send({ type: 'room.join', code, name: '二号' });
+    await D.wait((m) => m.type === 'room.state', 4000, 'join');
+    E.send({ type: 'room.join', code, name: '三号' });
+    const full = await E.wait((m) => m.type === 'error', 4000, 'room full');
+    check('人数上限:超过 2 人被拒(room_full)', full.code === 'room_full');
+
+    C.send({ type: 'queue.add', opId: 'q1', canonical: { title: '1' } });
+    await C.wait((m) => m.type === 'room.state' && m.room.queue.items.length === 1, 4000, 'add1');
+    C.send({ type: 'queue.add', opId: 'q2', canonical: { title: '2' } });
+    await C.wait((m) => m.type === 'room.state' && m.room.queue.items.length === 2, 4000, 'add2');
+    C.send({ type: 'queue.add', opId: 'q3', canonical: { title: '3' } });
+    const qFull = await C.wait((m) => m.type === 'queue.reject', 4000, 'queue full');
+    check('队列上限:超过上限被拒(queue_full)', qFull.reason === 'queue_full' && qFull.opId === 'q3');
+  } catch (e) {
+    check('限额测试:执行异常', false, e.message);
+  } finally {
+    for (const c of clients) c.close();
+    await sleep(100);
+    await svc.stop();
+  }
+}
+
+async function testM3Features() {
+  const port = 3194;
+  const svc = createPartyService({
+    port,
+    host: '127.0.0.1',
+    queueCooldownMs: 0,
+    iceServers: [
+      { urls: 'turn:turn.example.test:3478', username: 'u', credential: 'p' },
+      { urls: ['stun:stun.example.test:3478'] },
+    ],
+  });
+  try {
+    await svc.start();
+  } catch (e) {
+    check('M3 测试:服务启动', false, e.message);
+    return;
+  }
+  const H = makeClient(`ws://127.0.0.1:${port}/ws`);
+  const M = makeClient(`ws://127.0.0.1:${port}/ws`);
+  try {
+    await Promise.all([H.open(), M.open()]);
+    H.send({ type: 'room.create', name: '房主' });
+    const sH = await H.wait((m) => m.type === 'room.state' && m.you, 4000, 'create');
+    check('M4:room.state 带 iceServers(TURN 凭据 + STUN;字符串 urls 归一为数组)',
+      Array.isArray(sH.room.iceServers) && sH.room.iceServers.length === 2
+      && Array.isArray(sH.room.iceServers[0].urls) && sH.room.iceServers[0].urls[0] === 'turn:turn.example.test:3478'
+      && sH.room.iceServers[0].username === 'u');
+    const iceHttp = await (await fetch(`http://127.0.0.1:${port}/api/party/ice`)).json();
+    check('M4:/api/party/ice 返回同样配置', iceHttp.ok === true && iceHttp.iceServers?.length === 2);
+    const code = sH.room.code;
+    M.send({ type: 'room.join', code, name: '成员' });
+    const sM = await M.wait((m) => m.type === 'room.state' && m.you, 4000, 'join');
+    M.drain();
+    M.send({ type: 'queue.add', opId: 'm3a', place: 'tail', items: [{ title: '第一首' }, { title: '第二首' }] });
+    const added = await M.wait((m) => m.type === 'queue.added' && m.opId === 'm3a', 4000, 'add');
+    const stQ = await M.wait((m) => m.type === 'room.state' && m.room.queue.items.length === 2, 4000, 'states');
+    const ids = stQ.room.queue.items.map((it) => it.queueId);
+    check('M3:批量添加两首', added.added === 2);
+    H.send({ type: 'queue.resolve', items: ids.map((id) => ({ queueId: id, status: 'ready', source: 'netease', songId: '1' })) });
+    await M.wait((m) => m.type === 'room.state' && m.room.queue.items.every((it) => it.status === 'ready'), 4000, 'resolved');
+    M.send({ type: 'queue.play', queueId: ids[0], opId: 'play1' });
+    await M.wait((m) => m.type === 'room.state' && m.room.currentQueueId === ids[0] && m.room.playing, 4000, 'play');
+    H.send({ type: 'playback.update', playback: { title: '第一首', duration: 200, position: 10, playing: true, source: 'netease' } });
+    const pb1 = await M.wait((m) => m.type === 'playback.update', 4000, 'playback update');
+    check('M3:房主 playback.update 带时长 / 位置', pb1.playback?.duration === 200 && pb1.playback?.position === 10);
+    M.drain();
+    H.drain();
+    M.send({ type: 'playback.seek', position: 42 });
+    const seekH = await H.wait((m) => m.type === 'playback.seek', 4000, 'seek relay host');
+    const seekM = await M.wait((m) => m.type === 'playback.seek', 4000, 'seek relay member');
+    check('M3:全员可 seek 并广播(带 by)', seekH.position === 42 && seekH.by === sM.you.id && seekM.position === 42);
+    const pbAfterSeek = await M.wait((m) => m.type === 'playback.update' && m.playback?.position === 42, 4000, 'playback after seek');
+    check('M3:seek 后服务端播放位置同步为 42', pbAfterSeek.playback.position === 42);
+    M.drain();
+    H.drain();
+    H.send({ type: 'lyrics.update', queueId: ids[0], static: false, lines: [{ time: 0, text: '第一句', trans: 'first' }, { time: 5, text: '第二句' }] });
+    const lyM = await M.wait((m) => m.type === 'lyrics.update', 4000, 'lyrics to member');
+    check('M3:房主广播歌词(保留译文)', lyM.queueId === ids[0] && lyM.lines?.length === 2 && lyM.lines[0].trans === 'first');
+    M.send({ type: 'lyrics.update', queueId: ids[0], lines: [{ time: 0, text: '越权' }] });
+    const lyForbidden = await M.wait((m) => m.type === 'error' && m.code === 'forbidden', 4000, 'lyrics forbidden');
+    check('M3:非房主 lyrics.update 被拒', lyForbidden.code === 'forbidden');
+    const N = makeClient(`ws://127.0.0.1:${port}/ws`);
+    await N.open();
+    N.send({ type: 'room.join', code, name: '晚到' });
+    await N.wait((m) => m.type === 'room.state' && m.you, 4000, 'late state');
+    const lyN = await N.wait((m) => m.type === 'lyrics.update', 4000, 'late lyrics');
+    check('M3:晚加入者拿到当前歌词', lyN.queueId === ids[0] && lyN.lines?.length === 2);
+    N.close();
+  } catch (e) {
+    check('M3 测试:执行异常', false, e.message);
+  } finally {
+    H.close();
+    M.close();
+    await sleep(100);
+    await svc.stop();
+  }
+}
+
+async function testStandalone() {
+  const port = 3198;
+  const entry = path.join(__dirname, '..', 'party', 'server.js');
+  const child = spawn(process.execPath, [entry], {
+    env: { ...process.env, PARTY_PORT: String(port), PARTY_HOST: '127.0.0.1' },
+    stdio: 'ignore', // 沙箱/管道受限环境下也能启动;就绪用 health 轮询判断
+  });
+  let ok = false;
+  for (let i = 0; i < 50 && !ok; i += 1) {
+    await sleep(100);
+    try {
+      const r = await fetch(`http://127.0.0.1:${port}/api/party/health`);
+      if (r.ok) {
+        const j = await r.json();
+        ok = j.ok === true && j.service === 'rekg-party';
+      }
+    } catch { /* 还没起来 */ }
+  }
+  check('独立入口:node party/server.js 可单独启动', ok);
+  try { child.kill(); } catch { /* ignore */ }
+  await sleep(500);
+  let closed = false;
+  try { await fetch(`http://127.0.0.1:${port}/`); } catch { closed = true; }
+  check('独立入口:进程结束后端口释放', closed);
+}
+
+(async () => {
+  await testProtocol();
+  await testQueueOps();
+  await testLimits();
+  await testM3Features();
+  await testStandalone();
+  console.log(`\n========== ${total - failed}/${total} 通过 ==========`);
+  process.exit(failed ? 1 : 0);
+})();
