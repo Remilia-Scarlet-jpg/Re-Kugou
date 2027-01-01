@@ -12,6 +12,39 @@
       history.replaceState(null, '', clean.toString());
     } catch { /* ignore */ }
   }
+  // 房间页本机身份记忆:关闭窗口后再打开同一房间,自动以原昵称/房主身份重新进入
+  // (点页面内「离开」会清掉这份记忆;邀请链接仍只带房间码)
+  const IDENTITY_KEY = 'vmp.party.identities.v1';
+  function loadIdentities() {
+    try {
+      const d = JSON.parse(localStorage.getItem(IDENTITY_KEY) || '{}');
+      return d && typeof d === 'object' && !Array.isArray(d) ? d : {};
+    } catch {
+      return {};
+    }
+  }
+  function loadIdentity(code) {
+    if (!code) return null;
+    const it = loadIdentities()[String(code)];
+    return it && typeof it === 'object' ? it : null;
+  }
+  function saveIdentity(code, name, token) {
+    if (!/^[A-Z0-9]{6}$/.test(String(code || ''))) return;
+    const cleanName = String(name || '').trim().slice(0, 24);
+    if (!cleanName) return;
+    const all = loadIdentities();
+    all[code] = { name: cleanName, hostToken: token ? String(token).slice(0, 64) : '', at: Date.now() };
+    const keys = Object.keys(all).sort((a, b) => (all[b].at || 0) - (all[a].at || 0));
+    while (keys.length > 8) delete all[keys.pop()];
+    try { localStorage.setItem(IDENTITY_KEY, JSON.stringify(all)); } catch { /* ignore */ }
+  }
+  function forgetIdentity(code) {
+    if (!code) return;
+    const all = loadIdentities();
+    if (!(code in all)) return;
+    delete all[code];
+    try { localStorage.setItem(IDENTITY_KEY, JSON.stringify(all)); } catch { /* ignore */ }
+  }
   const ui = {
     nameInput: $('nameInput'),
     codeInput: $('codeInput'),
@@ -411,6 +444,13 @@
       you = msg.you || null;
       room = msg.room || null;
       if (!room) return;
+      if (you && you.name) {
+        const prevIdent = loadIdentity(room.code);
+        const wantToken = you.mirror ? hostToken : '';
+        if (!prevIdent || prevIdent.name !== you.name || (prevIdent.hostToken || '') !== wantToken) {
+          saveIdentity(room.code, you.name, wantToken);
+        }
+      }
       if (Array.isArray(room.iceServers)) iceServers = room.iceServers;
       if (prevHost && prevHost !== room.hostId) closePc();
       if (you && room.hostId === you.id) closePc();
@@ -541,6 +581,9 @@
       return;
     }
     if (msg.type === 'error') {
+      if (msg.code === 'host_left' || msg.code === 'invalid_token' || msg.code === 'room_not_found') {
+        forgetIdentity(room?.code || params.get('code') || '');
+      }
       if (hostToken && (msg.code === 'host_left' || (reconnecting && (msg.code === 'room_not_found' || msg.code === 'room_full' || msg.code === 'invalid_token' || msg.code === 'forbidden')))) {
         toast(ERROR_TEXT[msg.code] || '房主房间页连接已失效');
         resetToLobby();
@@ -562,6 +605,7 @@
       return;
     }
     if (msg.type === 'room.left') {
+      forgetIdentity(room?.code || params.get('code') || '');
       resetToLobby();
       return;
     }
@@ -1443,7 +1487,9 @@
     });
   });
   ui.leaveBtn.addEventListener('click', () => {
+    const code = room?.code || params.get('code') || '';
     if (ws && ws.readyState === WebSocket.OPEN) sendRaw({ type: 'room.leave' });
+    forgetIdentity(code);
     resetToLobby();
   });
 
@@ -1492,10 +1538,15 @@
 
   const qName = params.get('name') || '';
   const qCode = (params.get('code') || '').toUpperCase().slice(0, 6);
+  const savedIdent = qCode ? loadIdentity(qCode) : null;
   if (qName) ui.nameInput.value = qName;
+  else if (savedIdent && savedIdent.name) ui.nameInput.value = savedIdent.name;
   if (qCode) ui.codeInput.value = qCode;
+  // 地址里没有房主凭据(例如重新打开邀请链接)时,用本机保存的该房间房主凭据恢复房主身份
+  if (qCode && !hostToken && !qName && savedIdent && savedIdent.hostToken) hostToken = String(savedIdent.hostToken).slice(0, 64);
   if (qCode && hostToken) setTimeout(doAttach, 0);
   else if (qCode && qName) setTimeout(() => ui.joinBtn.click(), 0);
+  else if (qCode && savedIdent && savedIdent.name) setTimeout(() => ui.joinBtn.click(), 0);
 
   setInterval(() => {
     if (ws && ws.readyState === WebSocket.OPEN) sendRaw({ type: 'ping', t: Date.now() });

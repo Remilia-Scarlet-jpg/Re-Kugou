@@ -405,7 +405,7 @@ function createPartyService(options = {}) {
 
   function stateFor(member, mirror) {
     const room = member.room;
-    const you = { id: member.id, isHost: member.id === room.hostId };
+    const you = { id: member.id, name: member.name, isHost: member.id === room.hostId };
     if (mirror) you.mirror = true;
     // 房主主连接的 state 带镜像凭据(只发给房主本人;房间页凭它复用房主成员身份,不占位置)
     else if (member.mirrorToken) you.mirrorToken = member.mirrorToken;

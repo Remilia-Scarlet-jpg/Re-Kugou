@@ -154,6 +154,12 @@ export class PartyHost {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        this._stopPing();
+        this._pingTimer = setInterval(() => {
+          if (this.ws === sock && sock.readyState === WebSocket.OPEN) {
+            try { sock.send(JSON.stringify({ type: 'ping', t: Date.now() })); } catch { /* ignore */ }
+          }
+        }, 20000);
         resolve();
       };
       sock.onerror = () => {
@@ -171,10 +177,18 @@ export class PartyHost {
       };
       sock.onclose = () => {
         if (this.ws !== sock) return;
+        this._stopPing();
         this.ws = null;
         this._dropRoom();
       };
     });
+  }
+
+  _stopPing() {
+    if (this._pingTimer) {
+      clearInterval(this._pingTimer);
+      this._pingTimer = null;
+    }
   }
 
   async createRoom({ wsUrl, name }) {
@@ -931,6 +945,7 @@ export class PartyHost {
     this.catalogRefs.clear();
     this._catalogSeq = 0;
     this.mirrorToken = null;
+    this._stopPing();
     if (this._pendingState) {
       clearTimeout(this._stateTimer);
       const p = this._pendingState;
@@ -963,6 +978,7 @@ export class PartyHost {
       p.reject(new Error('已取消'));
     }
     this._send({ type: 'room.leave' });
+    this._stopPing();
     const sock = this.ws;
     this.ws = null;
     if (sock) {

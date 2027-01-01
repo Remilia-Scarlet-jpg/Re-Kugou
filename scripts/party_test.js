@@ -98,6 +98,7 @@ async function testProtocol() {
     const sA2 = await A.wait((m) => m.type === 'room.state' && m.room.members.length === 2, 4000, 'member broadcast');
     check('加入:成员 2 人 / 房主不变 / you 正确',
       sB.room.members.length === 2 && sB.room.hostId === sA.you.id && sB.you.isHost === false && sA2.room.members.length === 2);
+    check('建房/加入:you 带昵称(房间页本机身份记忆用)', sA.you.name === '房主' && sB.you.name === '听众');
     check('建房:房主 you 带镜像凭据(不进入房间公共状态)',
       typeof sA.you.mirrorToken === 'string' && sA.you.mirrorToken.length >= 16 && !JSON.stringify(sA.room).includes(sA.you.mirrorToken));
     check('加入:普通成员不带镜像凭据', !('mirrorToken' in sB.you));
