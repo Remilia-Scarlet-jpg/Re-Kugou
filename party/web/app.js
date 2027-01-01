@@ -61,7 +61,10 @@
     importForm: $('importForm'),
     importUrl: $('importUrl'),
     importStatus: $('importStatus'),
+    importCatalog: $('importCatalog'),
     importList: $('importList'),
+    importBack: $('importBack'),
+    importFull: $('importFull'),
     importSelectAll: $('importSelectAll'),
     importConfirm: $('importConfirm'),
   };
@@ -88,6 +91,11 @@
   let searchError = '';
   let importItems = [];
   let importReqId = null;
+  let importCatalogReqId = null;
+  let importCatalogSections = [];
+  let importCatalogTruncated = false;
+  let importView = 'catalog';
+  let importName = '';
   const pendingRequests = new Map(); // requestId -> { kind, timer }
   const pendingOps = new Map();      // opId -> { kind }
   let lyrics = null;
@@ -399,6 +407,7 @@
       enterRoomUi();
       renderAll();
       updateProgressUi();
+      if (importView === 'tracks' && ui.importModal && !ui.importModal.hidden) updateImportCount();
       return;
     }
     if (msg.type === 'playback.update') {
@@ -460,21 +469,56 @@
       renderSearchResults();
       return;
     }
+    if (msg.type === 'playlist.catalog.result') {
+      settleRequest(msg.requestId);
+      if (!importCatalogReqId || msg.requestId !== importCatalogReqId) return;
+      importCatalogReqId = null;
+      if (msg.error) {
+        importCatalogSections = [];
+        if (importView === 'catalog') {
+          renderImportCatalog();
+          ui.importStatus.textContent = `加载歌单失败：${msg.error}`;
+        }
+        return;
+      }
+      importCatalogSections = Array.isArray(msg.sections) ? msg.sections : [];
+      importCatalogTruncated = !!msg.truncated;
+      if (importView === 'catalog') {
+        renderImportCatalog();
+        const total = importCatalogSections.reduce((n, s) => n + (Array.isArray(s.items) ? s.items.length : 0), 0);
+        const note = importCatalogTruncated ? '（歌单较多，仅显示前一部分）' : '';
+        ui.importStatus.textContent = total
+          ? `共 ${total} 个歌单${note} · 点击歌单选择歌曲`
+          : '房主没有可用的在线歌单，可在下方粘贴歌单链接';
+      }
+      return;
+    }
     if (msg.type === 'playlist.result') {
       settleRequest(msg.requestId);
       if (!importReqId || msg.requestId !== importReqId) return;
+      importReqId = null;
       if (msg.error) {
         importItems = [];
         ui.importList.textContent = '';
-        ui.importStatus.textContent = `解析失败：${msg.error}`;
+        ui.importStatus.textContent = `加载失败：${msg.error}`;
+        ui.importBack.hidden = false;
+        ui.importFull.hidden = true;
         ui.importSelectAll.hidden = true;
         ui.importConfirm.hidden = true;
         return;
       }
       importItems = Array.isArray(msg.items) ? msg.items : [];
+      importName = msg.name || importName || '';
+      importView = 'tracks';
+      ui.importCatalog.hidden = true;
+      ui.importForm.hidden = true;
+      ui.importList.hidden = false;
+      ui.importBack.hidden = false;
       const total = Number(msg.total) || importItems.length;
-      let status = `「${msg.name || '歌单'}」共 ${total} 首`;
-      if (msg.truncated || total > importItems.length) status += `（最多列出前 ${importItems.length} 首）`;
+      const free = queueFreeSlots();
+      let status = `「${importName || '歌单'}」共 ${total} 首`;
+      if (msg.truncated || total > importItems.length) status += `（房主最多回传前 ${importItems.length} 首）`;
+      status += ` · 队列还可加入 ${free} 首`;
       ui.importStatus.textContent = status;
       renderImportList();
       return;
@@ -952,39 +996,176 @@
   }
 
   // ---------- 歌单导入 ----------
+  const IMPORT_SRC_LABEL = { kugou: '酷狗', netease: '网易云', qq: 'QQ 音乐' };
+
+  function queueFreeSlots() {
+    const max = Number(room?.maxQueue) || 100;
+    const used = Array.isArray(room?.queue?.items) ? room.queue.items.length : 0;
+    return Math.max(0, max - used);
+  }
+
+  function resetImportActions() {
+    if (ui.importBack) ui.importBack.hidden = true;
+    if (ui.importFull) ui.importFull.hidden = true;
+    if (ui.importSelectAll) ui.importSelectAll.hidden = true;
+    if (ui.importConfirm) ui.importConfirm.hidden = true;
+  }
+
+  function renderImportCatalog() {
+    if (!ui.importCatalog) return;
+    ui.importCatalog.textContent = '';
+    ui.importCatalog.hidden = false;
+    ui.importList.hidden = true;
+    ui.importList.textContent = '';
+    if (ui.importForm) ui.importForm.hidden = false;
+    resetImportActions();
+    for (const section of importCatalogSections) {
+      if (!section || !Array.isArray(section.items)) continue;
+      const sec = el('div', 'imp-sec');
+      sec.appendChild(el('div', 'imp-sec-title', `${section.title || '歌单'}${section.items.length ? ` · ${section.items.length}` : ''}`));
+      if (!section.items.length) sec.appendChild(el('div', 'imp-meta', '（暂无歌单）'));
+      for (const item of section.items) {
+        if (!item || !item.key) continue;
+        const btn = el('button', 'imp-pl');
+        btn.type = 'button';
+        const main = el('div', 'imp-pl-main');
+        main.appendChild(el('div', 'imp-pl-name', item.name || '未命名歌单'));
+        const src = item.source || section.source || '';
+        const meta = [
+          IMPORT_SRC_LABEL[src] || '',
+          Number(item.count) ? `${Number(item.count)} 首` : '',
+          item.owned === false ? '收藏' : '',
+        ].filter(Boolean).join(' · ');
+        if (meta) main.appendChild(el('div', 'imp-pl-meta', meta));
+        btn.appendChild(main);
+        btn.appendChild(el('span', 'imp-pl-arrow', '›'));
+        btn.addEventListener('click', () => requestImportByRef(item));
+        sec.appendChild(btn);
+      }
+      ui.importCatalog.appendChild(sec);
+    }
+    if (!ui.importCatalog.querySelector('.imp-sec')) {
+      ui.importCatalog.appendChild(el('div', 'imp-meta', '（没有可选的歌单）'));
+    }
+  }
+
+  function requestCatalog() {
+    if (!room) return;
+    if (importCatalogReqId) {
+      settleRequest(importCatalogReqId);
+      importCatalogReqId = null;
+    }
+    importCatalogSections = [];
+    importCatalogTruncated = false;
+    renderImportCatalog();
+    ui.importStatus.textContent = '正在加载歌单列表…（由房主从 REKG 读取我的歌单和账号歌单）';
+    importCatalogReqId = makeRequestId();
+    const rid = importCatalogReqId;
+    trackRequest(rid, 'catalog', 45000, (id) => {
+      if (importCatalogReqId !== id) return;
+      importCatalogReqId = null;
+      if (importView === 'catalog') ui.importStatus.textContent = '歌单列表加载超时：房主可能不在房间，或账号歌单读取较慢';
+    });
+    if (!sendRaw({ type: 'playlist.catalog.request', requestId: rid })) {
+      settleRequest(rid);
+      importCatalogReqId = null;
+      ui.importStatus.textContent = '房间连接已断开，无法读取歌单列表';
+    }
+  }
+
   function openImport() {
     if (!room) return;
-    ui.importModal.hidden = false;
-    ui.importStatus.textContent = '';
-    ui.importList.textContent = '';
-    ui.importUrl.value = '';
-    ui.importSelectAll.hidden = true;
-    ui.importConfirm.hidden = true;
+    if (importReqId) { settleRequest(importReqId); importReqId = null; }
     importItems = [];
+    importName = '';
+    importView = 'catalog';
     importReqId = null;
-    try { ui.importUrl.focus(); } catch { /* ignore */ }
+    if (ui.importModal) ui.importModal.hidden = false;
+    if (ui.importUrl) ui.importUrl.value = '';
+    ui.importList.textContent = '';
+    ui.importStatus.textContent = '';
+    renderImportCatalog();
+    requestCatalog();
   }
 
   function closeImport() {
     if (ui.importModal) ui.importModal.hidden = true;
     importReqId = null;
+    if (importCatalogReqId) { settleRequest(importCatalogReqId); importCatalogReqId = null; }
     importItems = [];
+    importName = '';
+    importView = 'catalog';
+    importCatalogSections = [];
+    if (ui.importCatalog) { ui.importCatalog.textContent = ''; ui.importCatalog.hidden = true; }
     if (ui.importList) ui.importList.textContent = '';
-    if (ui.importSelectAll) ui.importSelectAll.hidden = true;
-    if (ui.importConfirm) ui.importConfirm.hidden = true;
+    if (ui.importForm) ui.importForm.hidden = false;
+    resetImportActions();
+  }
+
+  function showCatalogView() {
+    if (importReqId) { settleRequest(importReqId); importReqId = null; }
+    importView = 'catalog';
+    importItems = [];
+    importName = '';
+    renderImportCatalog();
+    if (importCatalogSections.length) {
+      const total = importCatalogSections.reduce((n, s) => n + ((s.items && s.items.length) || 0), 0);
+      ui.importStatus.textContent = `共 ${total} 个歌单${importCatalogTruncated ? '（仅显示前一部分）' : ''} · 点击歌单选择歌曲`;
+    } else if (!importCatalogReqId) {
+      ui.importStatus.textContent = '点击上方歌单，或在下方粘贴歌单链接';
+    }
+  }
+
+  function requestImportByRef(item) {
+    if (!room) return;
+    if (importReqId) { settleRequest(importReqId); importReqId = null; }
+    importView = 'tracks';
+    importName = item.name || '';
+    importItems = [];
+    ui.importCatalog.hidden = true;
+    ui.importForm.hidden = true;
+    ui.importList.hidden = false;
+    ui.importList.textContent = '';
+    ui.importBack.hidden = false;
+    ui.importFull.hidden = true;
+    ui.importSelectAll.hidden = true;
+    ui.importConfirm.hidden = true;
+    ui.importStatus.textContent = `正在加载「${importName || '歌单'}」…`;
+    importReqId = makeRequestId();
+    const rid = importReqId;
+    trackRequest(rid, 'playlist', 30000, (id) => {
+      if (importReqId !== id) return;
+      importReqId = null;
+      ui.importStatus.textContent = '加载超时：房主可能不在房间，或歌单读取较慢';
+    });
+    if (!sendRaw({ type: 'playlist.request', requestId: rid, ref: item.key })) {
+      settleRequest(rid);
+      importReqId = null;
+      ui.importStatus.textContent = '房间连接已断开，无法读取歌单';
+    }
   }
 
   function updateImportCount() {
     const boxes = [...ui.importList.querySelectorAll('input[type=checkbox]')];
     const n = boxes.filter((b) => b.checked).length;
+    const free = queueFreeSlots();
     ui.importConfirm.textContent = n ? `导入选中（${n} 首）` : '导入选中';
-    ui.importConfirm.disabled = n === 0;
+    ui.importConfirm.disabled = n === 0 || free <= 0;
     ui.importSelectAll.textContent = (boxes.length && n === boxes.length) ? '取消全选' : '全选';
+    if (ui.importFull) {
+      ui.importFull.disabled = importItems.length === 0 || free <= 0;
+      ui.importFull.title = free > 0 ? `从歌单第一首开始，补满当前队列剩余 ${free} 个空位` : '队列已满';
+    }
   }
 
   function renderImportList() {
     ui.importList.textContent = '';
     const has = importItems.length > 0;
+    ui.importCatalog.hidden = true;
+    ui.importForm.hidden = true;
+    ui.importList.hidden = false;
+    ui.importBack.hidden = false;
+    ui.importFull.hidden = !has;
     ui.importSelectAll.hidden = !has;
     ui.importConfirm.hidden = !has;
     if (!has) return;
@@ -1009,21 +1190,43 @@
     if (ev) ev.preventDefault();
     const url = ui.importUrl.value.trim();
     if (!url) {
-      toast('请先粘贴歌单链接或歌单号');
+      toast('请先选择歌单或粘贴歌单链接');
       return;
     }
-    importReqId = makeRequestId();
+    if (importReqId) { settleRequest(importReqId); importReqId = null; }
+    importView = 'tracks';
+    importName = '';
     importItems = [];
+    ui.importCatalog.hidden = true;
+    ui.importForm.hidden = true;
+    ui.importList.hidden = false;
     ui.importList.textContent = '';
+    ui.importBack.hidden = false;
+    ui.importFull.hidden = true;
     ui.importStatus.textContent = '解析中…（由房主拉取歌单，较长的歌单可能要几秒）';
     ui.importSelectAll.hidden = true;
     ui.importConfirm.hidden = true;
-    trackRequest(importReqId, 'playlist', 30000, (rid) => {
-      if (importReqId !== rid) return;
+    importReqId = makeRequestId();
+    const rid = importReqId;
+    trackRequest(rid, 'playlist', 30000, (id) => {
+      if (importReqId !== id) return;
       importReqId = null;
       ui.importStatus.textContent = '解析超时：房主可能不在房间，或歌单太大';
     });
-    sendRaw({ type: 'playlist.request', requestId: importReqId, url });
+    if (!sendRaw({ type: 'playlist.request', requestId: rid, url })) {
+      settleRequest(rid);
+      importReqId = null;
+      ui.importStatus.textContent = '房间连接已断开，无法解析歌单';
+    }
+  }
+
+  function addImportItems(selected) {
+    const opId = makeOpId();
+    pendingOps.set(opId, { kind: 'import' });
+    if (!sendRaw({ type: 'queue.add', items: selected, place: 'tail', opId })) {
+      pendingOps.delete(opId);
+      toast('房间连接已断开，导入失败');
+    }
   }
 
   function confirmImport() {
@@ -1036,11 +1239,17 @@
       toast('请先勾选要导入的歌曲');
       return;
     }
-    const opId = makeOpId();
-    pendingOps.set(opId, { kind: 'import' });
-    if (!sendRaw({ type: 'queue.add', items: selected, place: 'tail', opId })) {
-      pendingOps.delete(opId);
-    }
+    if (queueFreeSlots() <= 0) { toast('队列已满（100 首）'); return; }
+    if (selected.length > 100) selected.length = 100;
+    addImportItems(selected);
+  }
+
+  function confirmImportFull() {
+    if (!importItems.length) { toast('这个歌单没有可添加的歌曲'); return; }
+    const free = queueFreeSlots();
+    if (free <= 0) { toast('队列已满（100 首）'); return; }
+    const selected = importItems.slice(0, free);
+    addImportItems(selected);
   }
 
   // ---------- 大厅 / 房间操作 ----------
@@ -1199,6 +1408,8 @@
     updateImportCount();
   });
   ui.importConfirm?.addEventListener('click', confirmImport);
+  ui.importFull?.addEventListener('click', confirmImportFull);
+  ui.importBack?.addEventListener('click', showCatalogView);
   ui.importModal?.addEventListener('click', (e) => {
     if (e.target === ui.importModal) closeImport();
   });

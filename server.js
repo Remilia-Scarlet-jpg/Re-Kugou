@@ -711,6 +711,8 @@ const QQ_ROUTES = new Set([
   // 自己创建的歌单加歌(2026-12-11):songlist/add 写入,user/songlist 拿本人 dirid 列表。
   // 注意分享导入的歌单拿到的是 disstid,**不是 dirid,不可写**。
   'songlist/add', 'user/songlist',
+  // 房间页导入歌单(2027-01-01):读取本人收藏的歌单列表(只读,分页)
+  'user/collect/songlist',
   // 登录/账号(由本服务转发到 qq-api 或自行实现)
   'user/detail', 'user/cookie', 'user/refresh',
 ]);

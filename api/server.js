@@ -151,6 +151,7 @@ const ALLOWED_MODULE_FILES = [
   'login_qr_key', 'login_qr_check', 'user_vip_detail',
   'playlist_add', 'user_detail', 'user_listen',
   'user_playlist', 'playlist_tracks_add',
+  'playlist_track_all_new',
 ];
 
 /**

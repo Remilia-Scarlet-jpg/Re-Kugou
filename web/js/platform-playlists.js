@@ -56,6 +56,27 @@ export async function getMyCreatedPlaylists(source) {
   return getKugouCreated();
 }
 
+/**
+ * 房间页导入歌单用：已登录平台账号下的全部歌单（自建 + 收藏，只读）。
+ * 与 getMyCreatedPlaylists 不同：这里允许只读收藏列表，也允许写入无关的元数据。
+ * → [{ id, altId, name, count, cover, source, owned }]；未登录/失败返回 []。
+ */
+export async function getAllAccountPlaylists(source) {
+  if (source === 'netease') return getAllNetease();
+  if (source === 'qq') return getAllQq();
+  return getAllKugou();
+}
+
+/** 该平台当前是否已登录（房间页导入歌单的场景：未登录就不展示账号歌单分组） */
+export async function isAccountLoggedIn(source) {
+  if (source === 'netease') return !!netease.getNeteaseLogin()?.userId;
+  if (source === 'qq') {
+    const info = await qq.getQqStatus().catch(() => null);
+    return !!(info && info.loggedIn && info.uin);
+  }
+  return hasLogin();
+}
+
 /** 酷狗:自己账号的歌单(v7/get_all_list 已按登录 cookie 过滤为本人) */
 async function getKugouCreated() {
   if (!hasLogin()) return [];
@@ -79,6 +100,42 @@ async function getKugouCreated() {
   }
 }
 
+/** 酷狗:账号下全部歌单（分页；列表接口返回的条目原样保留，收藏项若有 owner 差异则标记 owned:false） */
+async function getAllKugou() {
+  if (!hasLogin()) return [];
+  const uid = kugouUserId();
+  if (!uid) return [];
+  const out = [];
+  const seen = new Set();
+  try {
+    for (let page = 1; page <= 10; page += 1) {
+      const d = await kugou('/user/playlist', { pagesize: 100, page, timestamp: Date.now() });
+      const lists = d?.data?.info || d?.data?.list || [];
+      let added = 0;
+      for (const p of lists) {
+        const id = String(p.listid ?? p.list_id ?? '');
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        added += 1;
+        const owner = p.userid ?? p.user_id ?? p.list_userid ?? p.create_userid;
+        out.push({
+          id,
+          altId: String(p.global_collection_id ?? p.global_specialid ?? ''),
+          name: p.listname || p.name || '未命名歌单',
+          count: Number(p.songcount ?? p.song_count ?? p.count ?? 0),
+          cover: p.pic || p.img || '',
+          source: 'kugou',
+          owned: owner == null ? true : String(owner) === uid,
+        });
+      }
+      if (lists.length < 100 || !added) break;
+    }
+  } catch {
+    /* 保留已取到的页 */
+  }
+  return out;
+}
+
 /** 网易云:只留自己创建且未订阅的歌单(收藏来的 creator 不是你) */
 async function getNeteaseCreated() {
   const info = netease.getNeteaseLogin();
@@ -99,6 +156,42 @@ async function getNeteaseCreated() {
   } catch {
     return [];
   }
+}
+
+/** 网易云:账号下全部歌单（自建 + 收藏，分页）；owned 用于 UI 标「收藏」 */
+async function getAllNetease() {
+  const info = netease.getNeteaseLogin();
+  if (!info?.userId) return [];
+  const uid = String(info.userId);
+  const out = [];
+  const seen = new Set();
+  for (let offset = 0; offset < 2000; offset += 100) {
+    let d;
+    try {
+      d = await callNetease('user/playlist', { uid, limit: 100, offset, timestamp: Date.now() });
+    } catch {
+      break;
+    }
+    const lists = Array.isArray(d?.playlist) ? d.playlist : [];
+    let added = 0;
+    for (const p of lists) {
+      const id = String(p.id ?? '');
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      added += 1;
+      out.push({
+        id,
+        altId: '',
+        name: p.name || '未命名歌单',
+        count: Number(p.trackCount || 0),
+        cover: p.coverImgUrl || '',
+        source: 'netease',
+        owned: String(p.creator?.userId) === uid && !p.subscribed,
+      });
+    }
+    if (lists.length < 100 || !added) break;
+  }
+  return out;
 }
 
 /** 网易云代理请求(与 netease.js 同一通道，这里单独走是为了拿完整 playlist 数组) */
@@ -138,6 +231,62 @@ async function getQqCreated() {
   } catch {
     return [];
   }
+}
+
+/** QQ:账号下全部歌单（自建 + 收藏分页）；自建列表的 tid 才是 /songlist 的取曲 id，dirid 是写句柄 */
+async function getAllQq() {
+  const info = await qq.getQqStatus();
+  if (!info?.loggedIn || !info?.uin) return [];
+  const uin = String(info.uin);
+  const out = [];
+  const seen = new Set();
+  const add = (p, owned) => {
+    const fetchId = String(p.dissid ?? p.disstid ?? p.tid ?? p.dirid ?? '');
+    if (!fetchId) return false;
+    const uniq = `${fetchId}`;
+    if (seen.has(uniq)) return false;
+    seen.add(uniq);
+    const altCandidates = [p.tid, p.dirid, p.dissid].filter((x) => x != null && String(x) !== fetchId);
+    out.push({
+      id: fetchId,
+      altId: altCandidates.length ? String(altCandidates[0]) : '',
+      name: p.diss_name || p.dissname || p.name || '未命名歌单',
+      count: Number(p.song_cnt ?? p.songnum ?? p.song_count ?? 0),
+      cover: p.diss_cover || p.cd_cover || p.pic || '',
+      source: 'qq',
+      owned,
+    });
+    return true;
+  };
+  // 自建
+  try {
+    const res = await fetch(`/api/qq/user/songlist?id=${encodeURIComponent(uin)}&timestamp=${Date.now()}`);
+    if (res.ok) {
+      const d = await res.json();
+      if (d.ok) {
+        const list = d?.data?.data?.list || d?.data?.list || [];
+        for (const p of list) add(p, true);
+      }
+    }
+  } catch { /* 收藏列表仍可尝试 */ }
+  // 收藏（分页）
+  try {
+    let got = 0;
+    for (let pageNo = 1; pageNo <= 20; pageNo += 1) {
+      const res = await fetch(`/api/qq/user/collect/songlist?id=${encodeURIComponent(uin)}&pageNo=${pageNo}&pageSize=100&timestamp=${Date.now()}`);
+      if (!res.ok) break;
+      const d = await res.json();
+      if (!d.ok) break;
+      const data = d?.data?.data || d?.data || {};
+      const list = Array.isArray(data.list) ? data.list : [];
+      const before = out.length;
+      for (const p of list) if (add(p, false)) got += 1;
+      const addedNow = out.length - before;
+      const total = Number(data.total) || 0;
+      if (!list.length || list.length < 100 || (total && got >= total) || !addedNow) break;
+    }
+  } catch { /* ignore */ }
+  return out;
 }
 
 /**

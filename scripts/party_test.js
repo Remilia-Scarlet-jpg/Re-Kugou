@@ -282,6 +282,36 @@ async function testQueueOps() {
     const plRes = await M.wait((m) => m.type === 'playlist.result', 4000, 'playlist result');
     check('歌单:房主回传歌单曲目', plRes.requestId === 'pl1' && plRes.name === '测试歌单' && plRes.items?.length === 2 && plRes.total === 2);
 
+    M.drain(); H.drain();
+    M.send({ type: 'playlist.catalog.request', requestId: 'cat1' });
+    const catReq = await H.wait((m) => m.type === 'playlist.catalog.request', 4000, 'catalog relay');
+    check('歌单目录:请求转给房主', catReq.from === sM.you.id && catReq.requestId === 'cat1');
+    H.send({
+      type: 'playlist.catalog.result', to: sM.you.id, requestId: 'cat1', truncated: false, error: '',
+      sections: [
+        { id: 'saved', title: 'REKG 我的歌单', source: '', items: [{ key: 'c1', name: '我的歌单', count: 2, source: 'netease' }] },
+        { id: 'account-netease', title: '网易云账号歌单', source: 'netease', items: [{ key: 'c2', name: '收藏歌单', count: 1, owned: false }] },
+      ],
+    });
+    const catRes = await M.wait((m) => m.type === 'playlist.catalog.result', 4000, 'catalog result');
+    check('歌单目录:房主回传分组列表(保留 key/来源/收藏标记)',
+      catRes.requestId === 'cat1' && catRes.sections?.length === 2 &&
+      catRes.sections[0].items?.[0]?.key === 'c1' && catRes.sections[0].items?.[0]?.source === 'netease' &&
+      catRes.sections[1].items?.[0]?.owned === false);
+    M.drain();
+    M.send({ type: 'playlist.catalog.result', to: sM.you.id, requestId: 'cat1', sections: [] });
+    const catForbidden = await M.wait((m) => m.type === 'error' && m.code === 'forbidden', 4000, 'catalog forbidden');
+    check('歌单目录:非房主回传被拒', catForbidden.code === 'forbidden');
+
+    await sleep(1100);
+    M.drain(); H.drain();
+    M.send({ type: 'playlist.request', requestId: 'pl2', ref: 'c1' });
+    const plReqRef = await H.wait((m) => m.type === 'playlist.request', 4000, 'playlist ref relay');
+    check('歌单:按目录 ref 请求转给房主', plReqRef.from === sM.you.id && plReqRef.requestId === 'pl2' && plReqRef.ref === 'c1' && !plReqRef.url);
+    H.send({ type: 'playlist.result', to: sM.you.id, requestId: 'pl2', name: '我的歌单', total: 2, truncated: false, error: '', items: [{ title: '歌A' }, { title: '歌B' }] });
+    const plResRef = await M.wait((m) => m.type === 'playlist.result', 4000, 'playlist ref result');
+    check('歌单:按目录 ref 回传曲目', plResRef.requestId === 'pl2' && plResRef.name === '我的歌单' && plResRef.items?.length === 2);
+
     M.drain();
     M.send({ type: 'queue.add', opId: 'cap1', place: 'tail', items: [{ title: 'x1' }, { title: 'x2' }, { title: 'x3' }, { title: 'x4' }, { title: 'x5' }, { title: 'x6' }] });
     const capAck = await M.wait((m) => m.type === 'queue.added' && m.opId === 'cap1', 4000, 'cap ack');

@@ -14,6 +14,7 @@ import * as netease from './netease.js';
 import * as qq from './qq.js';
 import { searchAcrossPlatforms } from './multi-source.js';
 import { parseLRC, parsePlainLyric } from './lyrics.js';
+import * as platformPlaylists from './platform-playlists.js';
 
 const META_THROTTLE_MS = 2000;
 const STATE_TIMEOUT_MS = 6000;
@@ -68,6 +69,8 @@ export class PartyHost {
     this.lyricsCache = new Map();    // `${source}:${songId}` -> { lines, static }
     this._lyricsKey = null;
     this.iceServers = [];
+    this.catalogRefs = new Map();    // 房间导入歌单:短 ref -> 宿主侧歌单描述
+    this._catalogSeq = 0;
     this._bindPlayer();
   }
 
@@ -250,6 +253,10 @@ export class PartyHost {
       this._handlePlaylistRequest(msg);
       return;
     }
+    if (msg.type === 'playlist.catalog.request') {
+      this._handlePlaylistCatalogRequest(msg);
+      return;
+    }
     if (msg.type === 'error') {
       if (this._pendingState) {
         clearTimeout(this._stateTimer);
@@ -407,39 +414,229 @@ export class PartyHost {
     });
   }
 
+  _catalogRef(desc) {
+    this._catalogSeq += 1;
+    const key = `c${this._catalogSeq}`;
+    this.catalogRefs.set(key, desc);
+    return key;
+  }
+
+  /** 房间导入要用的歌单目录：REKG「我的歌单」在线项 + 已登录平台的账号歌单（自建 + 收藏） */
+  async _buildPlaylistCatalog() {
+    const sections = [];
+    let truncated = false;
+    let total = 0;
+    const MAX_PER_SECTION = 200;
+    const MAX_TOTAL = 400;
+    // 现有歌单：REKG 的「我的歌单」里保存的在线歌单；本地文件歌单不进房间目录
+    try {
+      const raw = JSON.parse(localStorage.getItem('vmp.myplaylists.v1') || '[]');
+      const items = [];
+      if (Array.isArray(raw)) {
+        for (const p of raw) {
+          if (!p || p.local) continue;
+          if (total >= MAX_TOTAL || items.length >= MAX_PER_SECTION) { truncated = true; break; }
+          const specialid = String(p.specialid || '').trim();
+          if (!specialid) continue;
+          let source = String(p.source || '').toLowerCase();
+          if (!['kugou', 'netease', 'qq'].includes(source)) {
+            if (/^nc:/i.test(specialid)) source = 'netease';
+            else if (/^qq:/i.test(specialid)) source = 'qq';
+            else source = 'kugou';
+          }
+          const name = String(p.specialname || '未命名歌单').slice(0, 120);
+          const key = this._catalogRef({ kind: 'saved', source, specialid, name, count: Number(p.count) || 0 });
+          items.push({ key, name, count: Math.max(0, Number(p.count) || 0), source });
+          total += 1;
+        }
+      }
+      if (items.length) sections.push({ id: 'saved', title: 'REKG 我的歌单', source: '', items });
+    } catch { /* 我的歌单不可读时仍返回账号歌单 */ }
+    for (const source of ['kugou', 'netease', 'qq']) {
+      let logged = false;
+      try { logged = await platformPlaylists.isAccountLoggedIn(source); } catch { logged = false; }
+      if (!logged) continue;
+      let lists = [];
+      try { lists = await platformPlaylists.getAllAccountPlaylists(source); } catch { lists = []; }
+      const items = [];
+      for (const p of lists) {
+        if (!p || !p.id) continue;
+        if (total >= MAX_TOTAL || items.length >= MAX_PER_SECTION) { truncated = true; break; }
+        const name = String(p.name || '未命名歌单').slice(0, 120);
+        const key = this._catalogRef({
+          kind: 'account', source, id: String(p.id), altId: p.altId ? String(p.altId) : '', name, count: Number(p.count) || 0,
+        });
+        const it = { key, name, count: Math.max(0, Number(p.count) || 0) };
+        if (p.owned === true || p.owned === false) it.owned = p.owned;
+        items.push(it);
+        total += 1;
+      }
+      sections.push({
+        id: `account-${source}`,
+        title: `${platformPlaylists.SOURCE_LABEL[source] || source}账号歌单`,
+        source,
+        items,
+      });
+    }
+    // WS 单条消息上限 128KB:给服务端留余量,按序列化字节数从尾部裁掉
+    const budget = 100 * 1024;
+    const jsonBytes = (secs) => {
+      try { return new TextEncoder().encode(JSON.stringify({ sections: secs })).length; } catch { return 0; }
+    };
+    while (sections.length && jsonBytes(sections) > budget) {
+      let removed = false;
+      for (let i = sections.length - 1; i >= 0; i -= 1) {
+        if (sections[i].items.length) {
+          sections[i].items.pop();
+          truncated = true;
+          removed = true;
+          break;
+        }
+      }
+      if (!removed) break;
+    }
+    return { sections, truncated };
+  }
+
+  async _handlePlaylistCatalogRequest(msg) {
+    const requestId = msg.requestId || null;
+    const to = msg.from;
+    try {
+      const catalog = await this._buildPlaylistCatalog();
+      this._send({
+        type: 'playlist.catalog.result', to, requestId,
+        sections: catalog.sections, truncated: catalog.truncated, error: '',
+      });
+    } catch (e) {
+      this._send({
+        type: 'playlist.catalog.result', to, requestId,
+        sections: [], truncated: false, error: String(e?.message || '歌单列表加载失败'),
+      });
+    }
+    return undefined;
+  }
+
+  async _fetchCatalogPlaylist(desc) {
+    const source = desc.source;
+    if (desc.kind === 'saved') {
+      const sid = String(desc.specialid || '');
+      if (source === 'netease') {
+        const id = sid.replace(/^nc:/i, '');
+        const r = await api.getNeteasePlaylist({ neteaseId: id });
+        if (r?.error) throw new Error(r.error);
+        return { name: r.name || desc.name || '', songs: r.songs || [], total: Number(r.trackCount) || (r.songs || []).length, truncated: !!r.truncated };
+      }
+      if (source === 'qq') {
+        const id = sid.replace(/^qq:/i, '');
+        const r = await api.getQqPlaylist({ qqId: id });
+        if (r?.error) throw new Error(r.error);
+        return { name: r.name || desc.name || '', songs: r.songs || [], total: Number(r.trackCount) || (r.songs || []).length, truncated: !!r.truncated };
+      }
+      if (/^https?:/i.test(sid)) {
+        const r = await api.getPlaylistSongs(sid, sid);
+        if (r?.error) throw new Error(r.error);
+        return { name: r.name || desc.name || '', songs: r.songs || [], total: desc.count || (r.songs || []).length, truncated: false };
+      }
+      // 数字 id 的酷狗收藏卡：先走登录态完整接口，失败再退回旧接口
+      let r = null;
+      try { r = await api.getKugouAccountPlaylistTracks(sid); } catch { r = null; }
+      if (!r || r.error || !Array.isArray(r.songs) || !r.songs.length) {
+        const old = await api.getPlaylistSongs(sid, '');
+        if (old?.error) throw new Error((r && r.error) || old.error);
+        return { name: old.name || desc.name || '', songs: old.songs || [], total: desc.count || (old.songs || []).length, truncated: (old.songs || []).length < (desc.count || 0) };
+      }
+      return { name: desc.name || '', songs: r.songs, total: desc.count || Number(r.total) || r.songs.length, truncated: !!r.truncated || (desc.count > r.songs.length) };
+    }
+    const id = String(desc.id || '');
+    if (source === 'netease') {
+      const r = await api.getNeteasePlaylist({ neteaseId: id });
+      if (r?.error) throw new Error(r.error);
+      return { name: r.name || desc.name || '', songs: r.songs || [], total: Number(r.trackCount) || (r.songs || []).length, truncated: !!r.truncated };
+    }
+    if (source === 'qq') {
+      let r = await api.getQqPlaylist({ qqId: id });
+      if (r?.error && desc.altId && desc.altId !== id) {
+        const alt = await api.getQqPlaylist({ qqId: desc.altId });
+        if (!alt?.error) r = alt;
+      }
+      if (r?.error) throw new Error(r.error);
+      return { name: r.name || desc.name || '', songs: r.songs || [], total: Number(r.trackCount) || (r.songs || []).length, truncated: !!r.truncated };
+    }
+    if (source === 'kugou') {
+      let r = null;
+      try { r = await api.getKugouAccountPlaylistTracks(id); } catch { r = null; }
+      if ((!r || r.error || !Array.isArray(r.songs) || !r.songs.length) && desc.altId) {
+        // 旧路径兜底：有的账号歌单条目带 global_collection_id，可用分享歌单 H5 接口取全量
+        const alt = await api.getPlaylistSongs(desc.altId, '');
+        if (!alt?.error && alt.songs?.length) r = { songs: alt.songs, name: alt.name || desc.name || '', total: (alt.songs || []).length, truncated: false };
+      }
+      if (!r || r.error || !Array.isArray(r.songs) || !r.songs.length) {
+        // 最后兜底：酷狗旧接口数字 id 只回前 10 首，但至少能导入（会标 truncated）
+        const old = await api.getPlaylistSongs(id, '');
+        if (!old?.error && old.songs?.length) {
+          r = { songs: old.songs, name: old.name || desc.name || '', total: desc.count || old.songs.length, truncated: true };
+        }
+      }
+      if (!r || r.error || !Array.isArray(r.songs) || !r.songs.length) {
+        throw new Error((r && r.error) || '酷狗账号歌单读取失败');
+      }
+      return {
+        name: desc.name || r.name || '',
+        songs: r.songs,
+        total: desc.count || Number(r.total) || r.songs.length,
+        truncated: !!r.truncated || (desc.count > r.songs.length),
+      };
+    }
+    throw new Error('不支持的歌单来源');
+  }
+
   async _handlePlaylistRequest(msg) {
     const requestId = msg.requestId || null;
     const to = msg.from;
     const url = String(msg.url || '').trim();
+    const ref = String(msg.ref || '').trim();
     const failRes = (error) => this._send({
       type: 'playlist.result', to, requestId, name: '', total: 0, truncated: false, error, items: [],
     });
     try {
-      const parsed = api.parsePlaylistInput(url);
-      if (!parsed) return failRes('无法识别歌单链接');
       let songs = [];
       let name = '';
       let total = 0;
-      if (parsed.neteaseId || parsed.neteaseUrl) {
-        const r = await api.getNeteasePlaylist(parsed);
-        if (r?.error) return failRes(r.error);
+      let truncated = false;
+      if (ref) {
+        const desc = this.catalogRefs.get(ref);
+        if (!desc) return failRes('歌单列表已过期，请重新打开导入');
+        const r = await this._fetchCatalogPlaylist(desc);
         songs = r.songs || [];
-        name = r.name || '';
-        total = Number(r.trackCount) || songs.length;
-      } else if (parsed.qqId) {
-        const r = await api.getQqPlaylist(parsed);
-        if (r?.error) return failRes(r.error);
-        songs = r.songs || [];
-        name = r.name || '';
-        total = Number(r.trackCount) || songs.length;
-      } else if (parsed.qqUrl) {
-        return failRes('QQ 音乐短链请用 App 内的「分享 → 复制链接」');
+        name = r.name || desc.name || '';
+        total = Number(r.total) || songs.length;
+        truncated = !!r.truncated;
       } else {
-        const r = await api.getPlaylistSongs(parsed.id || '', parsed.url || '');
-        if (r?.error) return failRes(r.error);
-        songs = r.songs || [];
-        name = r.name || '';
-        total = songs.length;
+        const parsed = api.parsePlaylistInput(url);
+        if (!parsed) return failRes('无法识别歌单链接');
+        if (parsed.neteaseId || parsed.neteaseUrl) {
+          const r = await api.getNeteasePlaylist(parsed);
+          if (r?.error) return failRes(r.error);
+          songs = r.songs || [];
+          name = r.name || '';
+          total = Number(r.trackCount) || songs.length;
+          truncated = !!r.truncated;
+        } else if (parsed.qqId) {
+          const r = await api.getQqPlaylist(parsed);
+          if (r?.error) return failRes(r.error);
+          songs = r.songs || [];
+          name = r.name || '';
+          total = Number(r.trackCount) || songs.length;
+          truncated = !!r.truncated;
+        } else if (parsed.qqUrl) {
+          return failRes('QQ 音乐短链请用 App 内的「分享 → 复制链接」');
+        } else {
+          const r = await api.getPlaylistSongs(parsed.id || '', parsed.url || '');
+          if (r?.error) return failRes(r.error);
+          songs = r.songs || [];
+          name = r.name || '';
+          total = songs.length;
+        }
       }
       const items = [];
       for (const s of songs.slice(0, MAX_PLAYLIST_ITEMS)) {
@@ -454,7 +651,7 @@ export class PartyHost {
         requestId,
         name,
         total: total || songs.length,
-        truncated: songs.length > MAX_PLAYLIST_ITEMS,
+        truncated: truncated || songs.length > MAX_PLAYLIST_ITEMS,
         error: '',
         items,
       });
@@ -660,6 +857,8 @@ export class PartyHost {
     this.songCache.clear();
     this.lyricsCache.clear();
     this._lyricsKey = null;
+    this.catalogRefs.clear();
+    this._catalogSeq = 0;
     if (this._pendingState) {
       clearTimeout(this._stateTimer);
       const p = this._pendingState;

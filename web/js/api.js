@@ -288,6 +288,81 @@ export async function getPlaylistSongs(specialid, url = '') {
   return { id: String(d.id || specialid || ''), name: d.name || '', songs: d.songs || [], error: '' };
 }
 
+/** 酷狗账号歌单(自己的 listid)新版全量曲目接口返回的歌曲 → Song */
+function mapKugouPlaylistRaw(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const hash = raw.hash || raw.filehash || raw.FileHash || '';
+  if (!hash) return null;
+  const file = String(raw.filename || raw.name || raw.file_name || '');
+  const parts = file.split(' - ');
+  const name = raw.songname || raw.song_name || raw.OriSongName || (parts.length > 1 ? parts.slice(1).join(' - ') : file) || '未知歌曲';
+  const artists = raw.singername || raw.singer_name || raw.SingerName || (parts.length > 1 ? parts[0] : (raw.author_name || '未知歌手'));
+  const ms = Number(raw.timelen ?? raw.duration_ms ?? 0);
+  const duration = ms > 0 ? Math.round(ms / 1000) : (raw.duration != null ? Math.round(Number(raw.duration)) : undefined);
+  return normSong({
+    source: 'kugou',
+    hash,
+    name,
+    artists,
+    img: raw.cover || raw.img || raw.Image || raw.album_cover || '',
+    duration,
+    albumId: raw.album_id || raw.AlbumID || raw.albumid || '',
+    mixsongid: raw.mixsongid || raw.mix_song_id || raw.MixSongID || '',
+  });
+}
+
+/**
+ * 酷狗账号歌单完整曲目(房间导入用)。
+ * 走白名单新开放的 /playlist/track/all/new(listid + 登录 cookie;带 token 才能读自己的歌单)，
+ * 逐页取,单页 300;失败返回 error,调用方不可退化成只有前 10 首的旧接口当成功。
+ * 注:此接口的歌曲顺序由上游决定(不是时间倒序)。
+ */
+export async function getKugouAccountPlaylistTracks(listid, onProgress) {
+  const id = String(listid || '').trim();
+  if (!id) return { error: '缺少酷狗歌单 id' };
+  const PAGE_SIZE = 300;
+  const MAX_PAGES = 20;
+  const songs = [];
+  const seen = new Set();
+  let total = 0;
+  try {
+    for (let page = 1; page <= MAX_PAGES; page += 1) {
+      const q = new URLSearchParams({
+        listid: id,
+        page: String(page),
+        pagesize: String(PAGE_SIZE),
+        timestamp: String(Date.now()),
+      });
+      const res = await fetch(`${CONFIG.API_BASE}/playlist/track/all/new?${q}`, { credentials: 'include' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const d = await res.json();
+      if (d?.status === 0) throw new Error(d?.error || d?.msg || '酷狗返回失败');
+      const data = d?.data || {};
+      const list = Array.isArray(data.songs) ? data.songs
+        : Array.isArray(data.info) ? data.info
+          : Array.isArray(d?.songs) ? d.songs : [];
+      if (!total) {
+        const n = Number(data.total ?? data.count ?? data.total_count ?? 0);
+        if (Number.isFinite(n) && n > 0) total = n;
+      }
+      let added = 0;
+      for (const raw of list) {
+        const s = mapKugouPlaylistRaw(raw);
+        if (!s || seen.has(s.hash)) continue;
+        seen.add(s.hash);
+        songs.push(s);
+        added += 1;
+      }
+      if (onProgress) onProgress({ fetched: songs.length, total: total || songs.length });
+      if (list.length < PAGE_SIZE || added === 0) break;
+    }
+    if (!songs.length) return { error: '酷狗歌单为空或无法读取' };
+    return { id, name: '', songs, total: total || songs.length, truncated: total > songs.length };
+  } catch (e) {
+    return { error: String(e?.message || '酷狗账号歌单读取失败') };
+  }
+}
+
 /**
  * 从用户粘贴的文本解析歌单:
  * - 网易云链接(music.163.com / y.music.163.com / 163cn.tv 短链)→ {neteaseId} 或 {neteaseUrl}

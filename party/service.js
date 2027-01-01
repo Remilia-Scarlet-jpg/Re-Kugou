@@ -466,6 +466,7 @@ function createPartyService(options = {}) {
       lastChatAt: 0,
       lastSearchAt: 0,
       lastPlaylistAt: 0,
+      lastPlaylistCatalogAt: 0,
       ws: conn.ws,
       room: null,
     };
@@ -505,6 +506,7 @@ function createPartyService(options = {}) {
       lastChatAt: 0,
       lastSearchAt: 0,
       lastPlaylistAt: 0,
+      lastPlaylistCatalogAt: 0,
       ws: conn.ws,
       room,
     };
@@ -822,11 +824,12 @@ function createPartyService(options = {}) {
   function handlePlaylistRequest(conn, member, room, msg) {
     const requestId = cleanLine(msg.requestId, 64);
     const url = cleanLine(msg.url, 500);
-    if (!requestId || !url) return fail(conn, 'invalid', '请先粘贴歌单链接');
+    const ref = cleanLine(msg.ref, 64);
+    if (!requestId || (!url && !ref)) return fail(conn, 'invalid', '请先选择歌单或粘贴链接');
     if (!rateOk(member, 'lastPlaylistAt', 1000)) return fail(conn, 'rate_limited', '解析太快了，每秒 1 次');
     const host = room.members.get(room.hostId);
     if (!host) return fail(conn, 'no_host', '房主不在房间');
-    host.ws.send({ type: 'playlist.request', requestId, from: member.id, url });
+    host.ws.send({ type: 'playlist.request', requestId, from: member.id, url, ref });
     return undefined;
   }
 
@@ -850,6 +853,65 @@ function createPartyService(options = {}) {
       truncated: !!msg.truncated,
       error: cleanLine(msg.error, 200),
       items,
+    });
+    return undefined;
+  }
+
+  function handlePlaylistCatalogRequest(conn, member, room, msg) {
+    const requestId = cleanLine(msg.requestId, 64);
+    if (!requestId) return fail(conn, 'invalid', '缺少请求 id');
+    if (!rateOk(member, 'lastPlaylistCatalogAt', 1000)) return fail(conn, 'rate_limited', '歌单列表刷新太快了，每秒 1 次');
+    const host = room.members.get(room.hostId);
+    if (!host) return fail(conn, 'no_host', '房主不在房间');
+    host.ws.send({ type: 'playlist.catalog.request', requestId, from: member.id });
+    return undefined;
+  }
+
+  function handlePlaylistCatalogResult(conn, member, room, msg) {
+    if (room.hostId !== member.id) return fail(conn, 'forbidden', '只有房主可以回传歌单列表');
+    const target = room.members.get(String(msg.to || ''));
+    if (!target) return fail(conn, 'member_not_found', '目标成员不在房间');
+    const sections = [];
+    const MAX_SECTIONS = 8;
+    const MAX_PER_SECTION = 200;
+    const MAX_TOTAL_ITEMS = 400;
+    let total = 0;
+    let truncated = !!msg.truncated;
+    if (Array.isArray(msg.sections)) {
+      for (const rawSec of msg.sections.slice(0, MAX_SECTIONS)) {
+        if (!rawSec || typeof rawSec !== 'object') continue;
+        const id = cleanLine(rawSec.id, 40);
+        const title = cleanLine(rawSec.title, 80);
+        if (!id || !title) continue;
+        const source = ['kugou', 'netease', 'qq'].includes(rawSec.source) ? rawSec.source : '';
+        const items = [];
+        if (Array.isArray(rawSec.items)) {
+          for (const rawIt of rawSec.items.slice(0, MAX_PER_SECTION)) {
+            if (total >= MAX_TOTAL_ITEMS) { truncated = true; break; }
+            const key = cleanLine(rawIt?.key, 40);
+            const name = cleanLine(rawIt?.name, 120);
+            if (!key || !name) continue;
+            const item = {
+              key,
+              name,
+              count: Math.max(0, Math.min(99999, Math.round(Number(rawIt?.count) || 0))),
+            };
+            if (['kugou', 'netease', 'qq'].includes(rawIt?.source)) item.source = rawIt.source;
+            if (rawIt?.owned === true) item.owned = true;
+            else if (rawIt?.owned === false) item.owned = false;
+            items.push(item);
+            total += 1;
+          }
+        }
+        sections.push({ id, title, source, items });
+      }
+    }
+    target.ws.send({
+      type: 'playlist.catalog.result',
+      requestId: cleanLine(msg.requestId, 64) || null,
+      sections,
+      truncated,
+      error: cleanLine(msg.error, 200),
     });
     return undefined;
   }
@@ -929,6 +991,8 @@ function createPartyService(options = {}) {
     if (msg.type === 'search.result') return handleSearchResult(conn, member, room, msg);
     if (msg.type === 'playlist.request') return handlePlaylistRequest(conn, member, room, msg);
     if (msg.type === 'playlist.result') return handlePlaylistResult(conn, member, room, msg);
+    if (msg.type === 'playlist.catalog.request') return handlePlaylistCatalogRequest(conn, member, room, msg);
+    if (msg.type === 'playlist.catalog.result') return handlePlaylistCatalogResult(conn, member, room, msg);
     return fail(conn, 'unknown_type', '未知消息类型');
   }
 

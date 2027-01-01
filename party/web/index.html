@@ -117,14 +117,17 @@
         <span>导入歌单</span>
         <button class="icon" id="importClose" type="button" aria-label="关闭导入">×</button>
       </div>
-      <div class="modal-tip">粘贴歌单分享链接（酷狗 / 网易云 / QQ），由房主解析后勾选歌曲，默认插到队尾。</div>
+      <div class="modal-tip">从房主 REKG 的「我的歌单」或已登录账号的歌单里选择；点歌单后可全量添加（从第一首铺满队列）或勾选歌曲（最多 100 首）。也可以粘贴歌单链接。</div>
+      <div class="modal-list import-catalog" id="importCatalog"></div>
       <form class="modal-row" id="importForm" autocomplete="off">
-        <input id="importUrl" maxlength="500" placeholder="歌单链接或歌单号" autocomplete="off">
+        <input id="importUrl" maxlength="500" placeholder="也可粘贴歌单链接或歌单号" autocomplete="off">
         <button class="btn primary" type="submit">解析</button>
       </form>
       <div class="modal-status" id="importStatus"></div>
       <div class="modal-list" id="importList"></div>
       <div class="modal-actions">
+        <button class="btn ghost imp-back" id="importBack" type="button" hidden>← 返回歌单</button>
+        <button class="btn primary" id="importFull" type="button" title="从歌单第一首开始，补满当前队列剩余空位" hidden>全量添加</button>
         <button class="btn" id="importSelectAll" type="button" hidden>全选</button>
         <button class="btn primary" id="importConfirm" type="button" hidden>导入选中</button>
       </div>
