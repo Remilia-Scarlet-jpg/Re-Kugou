@@ -15,6 +15,7 @@ import * as qq from './qq.js';
 import { searchAcrossPlatforms } from './multi-source.js';
 import { parseLRC, parsePlainLyric } from './lyrics.js';
 import * as platformPlaylists from './platform-playlists.js';
+import { isTransOn, needsTranslation, translateLines } from './translate.js';
 
 const META_THROTTLE_MS = 2000;
 const STATE_TIMEOUT_MS = 6000;
@@ -71,6 +72,10 @@ export class PartyHost {
     this.iceServers = [];
     this.catalogRefs = new Map();    // 房间导入歌单:短 ref -> 宿主侧歌单描述
     this._catalogSeq = 0;
+    // 房主切换「AI 译文」开关时,重发当前曲目歌词(房间页跟随单人版)
+    if (typeof window !== 'undefined') {
+      window.addEventListener('vkg-trans-changed', () => this._onTransChanged());
+    }
     this._bindPlayer();
   }
 
@@ -674,21 +679,84 @@ export class PartyHost {
     const song = this.resolvedSongs.get(qid);
     if (!song) return; // 等解析完成后的 room.state 再触发
     this._lyricsKey = qid;
-    const key = hintKey(song.source || 'kugou', songHintId(song) || qid);
+    const base = hintKey(song.source || 'kugou', songHintId(song) || qid);
+    const useAi = isTransOn();
+    const key = useAi ? `${base}#ai` : base;
     if (this.lyricsCache.has(key)) {
       this._sendLyrics(qid, this.lyricsCache.get(key));
       return;
     }
+    const sendIfCurrent = (data) => { if (this.room && this.room.currentQueueId === qid) this._sendLyrics(qid, data); };
     this._loadLyricFor(song).then((data) => {
-      if (this.lyricsCache.size >= 40) {
-        const first = this.lyricsCache.keys().next().value;
-        this.lyricsCache.delete(first);
-      }
-      this.lyricsCache.set(key, data);
-      if (this.room && this.room.currentQueueId === qid) this._sendLyrics(qid, data);
+      this._putLyricsCache(base, data);
+      sendIfCurrent(data);
+      if (!useAi) return;
+      // AI 译文异步补齐(与单人版同一开关 / 同一缓存的翻译服务),补齐后再广播一次
+      this._translateRoomLyrics(song, data).then((translated) => {
+        if (translated === data) return; // 未翻译(开关关了 / 无需翻 / 失败):原文已经发过
+        this._putLyricsCache(key, translated);
+        if (isTransOn()) sendIfCurrent(translated);
+      });
     }).catch(() => {
-      if (this.room && this.room.currentQueueId === qid) this._sendLyrics(qid, { static: false, lines: [] });
+      sendIfCurrent({ static: false, lines: [] });
     });
+  }
+
+  _putLyricsCache(key, data) {
+    if (!key || !data) return;
+    if (this.lyricsCache.has(key)) this.lyricsCache.delete(key);
+    if (this.lyricsCache.size >= 80) {
+      const first = this.lyricsCache.keys().next().value;
+      this.lyricsCache.delete(first);
+    }
+    this.lyricsCache.set(key, data);
+  }
+
+  /** 房主切换 AI 译文开关:清掉当前曲目的歌词缓存并重新广播(关闭时只保留接口自带译文) */
+  _onTransChanged() {
+    if (!this._roomMode || !this.room) return;
+    const qid = this.room.currentQueueId;
+    if (!qid) return;
+    const song = this.resolvedSongs.get(qid);
+    if (song) {
+      const base = hintKey(song.source || 'kugou', songHintId(song) || qid);
+      this.lyricsCache.delete(base);
+      this.lyricsCache.delete(`${base}#ai`);
+    }
+    this._lyricsKey = null;
+    this._ensureLyricsForCurrent();
+  }
+
+  /**
+   * 房间页的 AI 译文:判据与 LyricsView._maybeTranslate 完全一致
+   * (接口自带双语覆盖率 ≥60% 就不再翻;中文歌不翻;只补空缺行)。
+   * 返回新的 data(不修改传入对象),失败静默保留原文。
+   */
+  async _translateRoomLyrics(song, data) {
+    if (!data || data.static || !Array.isArray(data.lines) || !data.lines.length) return data;
+    if (!isTransOn()) return data;
+    const lines = data.lines.slice(0, 400).map((l) => ({
+      time: l.time,
+      text: String(l.text || ''),
+      ...(l.trans ? { trans: l.trans } : {}),
+    }));
+    const total = lines.length;
+    const have = lines.filter((l) => l.trans).length;
+    if (have >= Math.max(2, Math.ceil(total * 0.6))) return data;
+    const need = lines.filter((l) => !l.trans).map((l) => l.text);
+    if (!needsTranslation(need)) return data;
+    let r = null;
+    try { r = await translateLines(song, lines.map((l) => l.text)); } catch { r = null; }
+    if (!r?.ok) return data;
+    let filled = 0;
+    lines.forEach((l, i) => {
+      if (!l.trans && r.translations[i]) {
+        l.trans = r.translations[i];
+        l.aiTrans = true;
+        filled += 1;
+      }
+    });
+    return filled ? { static: false, lines } : data;
   }
 
   async _loadLyricFor(song) {

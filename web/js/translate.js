@@ -11,6 +11,7 @@
 const STORE_KEY = 'vmp.lyricTrans.v1';
 const CACHE_MAX = 40; // 最多缓存 40 首(对象键顺序 = 写入顺序,超了丢最旧的)
 const CHUNK = 150; // 单次请求行数上限(与服务端 TRANSLATE_MAX_LINES 对齐)
+const inflight = new Map(); // 同一首并发翻译去重(单人歌词与房间页广播可能同时触发)
 
 const KANA_RE = /[\u3040-\u30ff]/;
 const CJK_RE = /[\u3400-\u9fff]/;
@@ -41,6 +42,10 @@ export function setTransOn(on) {
   const s = readStore();
   s.on = !!on;
   writeStore(s);
+  // 联机听歌:房主端据此重发当前曲目的歌词(带/不带 AI 译文)
+  try {
+    if (typeof window !== 'undefined') window.dispatchEvent(new Event('vkg-trans-changed'));
+  } catch { /* ignore */ }
 }
 
 /**
@@ -82,9 +87,9 @@ export function clearCached(hash) {
  * 翻译整首歌的歌词(命中缓存直接返回)。
  * @returns {Promise<{ok:boolean, translations?:string[], reason?:string, cached?:boolean}>}
  */
-export async function translateLines(song, lines) {
+export function translateLines(song, lines) {
   const texts = (lines || []).map((t) => String(t || ''));
-  if (!texts.length) return { ok: false, reason: 'empty' };
+  if (!texts.length) return Promise.resolve({ ok: false, reason: 'empty' });
   // 缓存键与歌词视图保持一致:酷狗 hash / 网易云 n:<id> / QQ q:<songmid>(后两者 hash 恒空)
   const key =
     song?.source === 'netease' && song.id != null
@@ -94,38 +99,46 @@ export async function translateLines(song, lines) {
         : song?.hash;
   const cached = getCached(key);
   if (cached && cached.length >= texts.length) {
-    return { ok: true, translations: cached.slice(0, texts.length), cached: true };
+    return Promise.resolve({ ok: true, translations: cached.slice(0, texts.length), cached: true });
   }
+  const dedupe = key || `anon:${texts.slice(0, 12).join('|')}`;
+  const running = inflight.get(dedupe);
+  if (running) return running;
 
-  const out = [];
-  for (let i = 0; i < texts.length; i += CHUNK) {
-    const slice = texts.slice(i, i + CHUNK);
-    let r = null;
-    try {
-      const res = await fetch('/api/translate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          song: song ? `${song.name || ''} - ${song.artists || ''}` : '',
-          lines: slice,
-        }),
-      });
-      r = await res.json();
-    } catch {
-      return { ok: false, reason: 'network' };
+  const task = (async () => {
+    const out = [];
+    for (let i = 0; i < texts.length; i += CHUNK) {
+      const slice = texts.slice(i, i + CHUNK);
+      let r = null;
+      try {
+        const res = await fetch('/api/translate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            song: song ? `${song.name || ''} - ${song.artists || ''}` : '',
+            lines: slice,
+          }),
+        });
+        r = await res.json();
+      } catch {
+        return { ok: false, reason: 'network' };
+      }
+      if (!r?.ok) return { ok: false, reason: r?.reason || 'error' };
+      out.push(...(r.translations || []));
     }
-    if (!r?.ok) return { ok: false, reason: r?.reason || 'error' };
-    out.push(...(r.translations || []));
-  }
 
-  if (key) {
-    const s = readStore();
-    s.cache[key] = out;
-    const keys = Object.keys(s.cache);
-    while (keys.length > CACHE_MAX) delete s.cache[keys.shift()];
-    writeStore(s);
-  }
-  return { ok: true, translations: out };
+    if (key) {
+      const s = readStore();
+      s.cache[key] = out;
+      const keys = Object.keys(s.cache);
+      while (keys.length > CACHE_MAX) delete s.cache[keys.shift()];
+      writeStore(s);
+    }
+    return { ok: true, translations: out };
+  })();
+  inflight.set(dedupe, task);
+  task.finally(() => { if (inflight.get(dedupe) === task) inflight.delete(dedupe); }).catch(() => {});
+  return task;
 }
 
 // ---------- 密钥配置(读写本机服务;页面永远拿不到明文,只拿掩码) ----------

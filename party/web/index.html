@@ -48,30 +48,36 @@
       <button class="btn" id="listenMuteBtn" type="button" hidden>静音</button>
     </div>
     <section class="stage" id="stage">
+      <img class="stage-bg" id="stageBg" alt="" hidden>
+      <div class="stage-shade" aria-hidden="true"></div>
       <div class="stage-empty" id="stageEmpty">
         <div class="stage-badge">一起听</div>
         <div class="stage-hint" id="stageHint">等待房主播放…</div>
       </div>
       <div class="nowplaying" id="nowPlaying" hidden>
-        <img class="cover" id="cover" alt="" hidden>
-        <div class="cover-placeholder" id="coverPlaceholder">♫</div>
-        <div class="np-meta">
-          <div class="np-title" id="npTitle"></div>
-          <div class="np-artist" id="npArtist"></div>
-          <div class="np-lyrics" id="npLyrics"></div>
+        <div class="np-head">
+          <img class="cover" id="cover" alt="" hidden>
+          <div class="cover-placeholder" id="coverPlaceholder">♫</div>
+          <div class="np-meta">
+            <div class="np-title" id="npTitle"></div>
+            <div class="np-artist" id="npArtist"></div>
+          </div>
         </div>
+        <div class="np-lyrics" id="npLyrics"></div>
       </div>
     </section>
-    <div class="transport" id="transport">
-      <button class="btn" id="prevBtn" type="button">上一首</button>
-      <button class="btn primary" id="playBtn" type="button">播放</button>
-      <button class="btn" id="nextBtn" type="button">下一首</button>
-      <span class="transport-hint" id="transportHint"></span>
-    </div>
-    <div class="seekbar" id="seekRow">
-      <span class="seek-time" id="seekCur">0:00</span>
-      <input type="range" id="seekBar" min="0" max="1" step="1" value="0">
-      <span class="seek-time" id="seekDur">0:00</span>
+    <div class="deck">
+      <div class="transport" id="transport">
+        <button class="btn" id="prevBtn" type="button">上一首</button>
+        <button class="btn primary" id="playBtn" type="button">播放</button>
+        <button class="btn" id="nextBtn" type="button">下一首</button>
+        <span class="transport-hint" id="transportHint"></span>
+      </div>
+      <div class="seekbar" id="seekRow">
+        <span class="seek-time" id="seekCur">0:00</span>
+        <input type="range" id="seekBar" min="0" max="1" step="1" value="0">
+        <span class="seek-time" id="seekDur">0:00</span>
+      </div>
     </div>
     <section class="seats" id="seats"></section>
   </main>

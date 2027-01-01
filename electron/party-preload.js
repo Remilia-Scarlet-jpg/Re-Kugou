@@ -25,15 +25,15 @@ html.rekg-party-app .topbar [role="button"] { -webkit-app-region: no-drag; }
 .rekg-win-btn {
   -webkit-app-region: no-drag;
   width: 30px; height: 28px; padding: 0; border: 0; border-radius: 999px;
-  background: transparent; color: var(--muted, #857d6f);
+  background: transparent; color: var(--text-2, #b6bec6);
   font: inherit; font-size: 14px; line-height: 1; cursor: pointer;
   display: flex; align-items: center; justify-content: center;
 }
-.rekg-win-btn:hover { background: rgba(33, 29, 22, .08); color: var(--ink, #211d16); }
+.rekg-win-btn:hover { background: rgba(255, 255, 255, .10); color: var(--ink, #e8ecef); }
 .rekg-win-fallback {
   position: fixed; top: 0; left: 0; right: 0; height: 34px; z-index: 2147483647;
   display: flex; align-items: center; gap: 10px; padding: 0 12px;
-  background: #F3EFE7; color: #211D16; box-shadow: 0 1px 0 rgba(33, 29, 22, .10);
+  background: #0b0d11; color: #e8ecef; box-shadow: inset 0 1px 0 rgba(255, 255, 255, .10);
   font: 13px/1.2 "Microsoft YaHei", system-ui, sans-serif;
   -webkit-app-region: drag; user-select: none;
 }

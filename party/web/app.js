@@ -58,6 +58,7 @@
     seekDur: $('seekDur'),
     importModal: $('importModal'),
     importClose: $('importClose'),
+    stageBg: $('stageBg'),
     importForm: $('importForm'),
     importUrl: $('importUrl'),
     importStatus: $('importStatus'),
@@ -97,6 +98,8 @@
   let importView = 'catalog';
   let importName = '';
   const pendingRequests = new Map(); // requestId -> { kind, timer }
+  if (ui.stageBg) ui.stageBg.addEventListener('error', () => { ui.stageBg.hidden = true; ui.stageBg.removeAttribute('src'); });
+  if (ui.cover) ui.cover.addEventListener('error', () => { ui.cover.hidden = true; if (ui.coverPlaceholder) ui.coverPlaceholder.hidden = false; });
   const pendingOps = new Map();      // opId -> { kind }
   let lyrics = null;
   let lyricIdx = -1;
@@ -663,22 +666,29 @@
       if (!cover && pb && pb.cover) cover = pb.cover;
       if (!title && pb && pb.title) { title = pb.title; artists = pb.artists || ''; }
     }
+    const bg = cover ? String(cover).replace(/^http:\/\//i, 'https://') : '';
     if (title) {
       ui.stageEmpty.hidden = true;
       ui.nowPlaying.hidden = false;
       ui.npTitle.textContent = title;
       ui.npArtist.textContent = artists;
-      if (cover) {
+      if (bg) {
         ui.cover.hidden = false;
         ui.coverPlaceholder.hidden = true;
-        ui.cover.src = cover;
+        if (ui.cover.getAttribute('src') !== bg) ui.cover.src = bg;
+        if (ui.stageBg) {
+          ui.stageBg.hidden = false;
+          if (ui.stageBg.getAttribute('src') !== bg) ui.stageBg.src = bg;
+        }
       } else {
         ui.cover.hidden = true;
         ui.coverPlaceholder.hidden = false;
+        if (ui.stageBg) { ui.stageBg.hidden = true; ui.stageBg.removeAttribute('src'); }
       }
     } else {
       ui.nowPlaying.hidden = true;
       ui.stageEmpty.hidden = false;
+      if (ui.stageBg) { ui.stageBg.hidden = true; ui.stageBg.removeAttribute('src'); }
       ui.stageHint.textContent = items.length
         ? '房间当前没有播放的歌曲 —— 在队列里点一首开始播放'
         : '房间当前没有播放的歌曲 —— 在队列里搜索 / 导入歌曲后点击播放';
@@ -768,6 +778,7 @@
       box.textContent = '';
       for (const line of lyrics.lines.slice(0, 3)) {
         const d = el('div', 'ly-line', line.text || '');
+        if (line.trans) d.appendChild(el('span', 'ly-trans', line.trans));
         box.appendChild(d);
       }
       return;
@@ -785,11 +796,19 @@
     if (!cur) return;
     const prev = idx > 0 ? lyrics.lines[idx - 1] : null;
     const next = idx + 1 < lyrics.lines.length ? lyrics.lines[idx + 1] : null;
-    if (prev) box.appendChild(el('div', 'ly-line', prev.text || ''));
+    if (prev) {
+      const prevEl = el('div', 'ly-line ly-prev', prev.text || '');
+      if (prev.trans) prevEl.appendChild(el('span', 'ly-trans', prev.trans));
+      box.appendChild(prevEl);
+    }
     const curEl = el('div', 'ly-line cur', cur.text || '');
     if (cur.trans) curEl.appendChild(el('span', 'ly-trans', cur.trans));
     box.appendChild(curEl);
-    if (next) box.appendChild(el('div', 'ly-line', next.text || ''));
+    if (next) {
+      const nextEl = el('div', 'ly-line ly-next', next.text || '');
+      if (next.trans) nextEl.appendChild(el('span', 'ly-trans', next.trans));
+      box.appendChild(nextEl);
+    }
   }
 
   const STATUS_TEXT = { pending: '等待房主解析', ready: '已解析', failed: '解析失败' };
