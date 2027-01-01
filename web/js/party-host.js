@@ -114,6 +114,7 @@ export class PartyHost {
       this._pushPlayback(true);
       this._reportAutoAdvance(song);
     });
+    player.on('ended', (song) => this._onSongEnded(song));
     player.on('statechange', (s) => {
       this._pushPlayback(true);
       this._reportPlayState(s);
@@ -197,6 +198,7 @@ export class PartyHost {
     // 必须在用户点击手势内建立抓流(AudioContext 创建/唤醒)
     this.stream = await player.ensureCapture();
     this._roomMode = false;
+    try { player.setAutoNextOnEnd(true); } catch { /* ignore */ }
     try {
       await this._connect(wsUrl);
     } catch (e) {
@@ -224,6 +226,7 @@ export class PartyHost {
       playMode: player.getPlayMode(),
     };
     this._roomMode = true;
+    try { player.setAutoNextOnEnd(false); } catch { /* ignore */ }
     try { player.setPlayMode('order'); } catch { /* ignore */ }
     try { player.clear(); } catch { /* ignore */ }
     this.room = state.room || this.room;
@@ -379,6 +382,14 @@ export class PartyHost {
       // 自然播完 / 主应用里切歌:把真实当前曲报给房间
       this._send({ type: 'playback.report', queueId: song._rqid, playing: true });
     }
+  }
+
+  /** 自然播完:告诉房间服务把这歌从队列剔除;下一首与「到队尾停止」都由服务端房间状态驱动 */
+  _onSongEnded(song) {
+    if (!this._roomMode || this._applyingRoom || !this.room) return;
+    if (!this.you || this.room.hostId !== this.you.id) return;
+    if (!song || !song._rqid) return;
+    this._send({ type: 'playback.finished', queueId: song._rqid });
   }
 
   _reportPlayState(s) {
@@ -954,6 +965,7 @@ export class PartyHost {
     }
     const wasRoom = this._roomMode || !!this._solo;
     this._roomMode = false;
+    try { player.setAutoNextOnEnd(true); } catch { /* ignore */ }
     // 只在真的进过房间时动播放器:建房失败/连接失败不能清掉单人队列
     if (wasRoom) {
       try { player.clear(); } catch { /* ignore */ }

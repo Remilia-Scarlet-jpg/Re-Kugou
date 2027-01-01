@@ -36,6 +36,7 @@ class Player {
     this._graphBuilt = false;
     this._analyser = null;
     this._listeners = {};
+    this._autoNextOnEnded = true; // 联机房间模式由服务端队列驱动下一首(自然播完不等同于普通循环)
 
     // 音量写盘:拖滑杆连发 input → 防抖;pagehide 再同步落一次,拖完立刻刷新也不丢
     const writeVolume = () => {
@@ -97,7 +98,11 @@ class Player {
     this.audio.addEventListener('pause', () => {
       if (this.state !== 'loading' && this.state !== 'resolving') this._setState('paused');
     });
-    this.audio.addEventListener('ended', () => this.next());
+    this.audio.addEventListener('ended', () => {
+      const cur = this.getCurrent();
+      this._emit('ended', cur);
+      if (this._autoNextOnEnded) this.next();
+    });
     this.audio.addEventListener('timeupdate', () => this._emit('timeupdate', this.audio.currentTime));
     this.audio.addEventListener('loadedmetadata', () => this._emit('durationchange'));
     this.audio.addEventListener('error', () => this._onAudioError());
@@ -386,11 +391,22 @@ class Player {
       order.splice(pos, 0, i);
       return this.setQueueOrder(order);
     }
+    // 置顶:通常到队首;但当前播放曲就在队首时,放到它正下方(成为接下来第一首),
+    // 避免把歌插到"正在播放"的上面(顺序播放会跳过它,要等绕一圈)
+    const topBelowCurrent = where === 'top' && this.index === 0 && i !== this.index;
     order.splice(i, 1);
-    if (where === 'top') order.unshift(i);
+    if (where === 'top') {
+      if (topBelowCurrent) order.splice(1, 0, i);
+      else order.unshift(i);
+    }
     else if (where === 'bottom') order.push(i);
     else return false;
     return this.setQueueOrder(order);
+  }
+
+  /** 自然播完之后是否自动调 next()(联机房间模式关掉,由服务端 playback.finished 广播驱动) */
+  setAutoNextOnEnd(on) {
+    this._autoNextOnEnded = on !== false;
   }
 
   /** 预取某首歌的播放地址(后台,失败静默);传 song 对象(_resolveWithCache 读 hash 或平台 id) */

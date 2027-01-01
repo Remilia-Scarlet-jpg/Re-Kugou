@@ -499,6 +499,98 @@ async function testM3Features() {
   }
 }
 
+async function testQueueFinishAndTop() {
+  const port = 3193;
+  const svc = createPartyService({ port, host: '127.0.0.1', maxQueue: 10, queueCooldownMs: 0 });
+  try {
+    await svc.start();
+  } catch (e) {
+    check('播完剔除/置顶测试:服务启动', false, e.message);
+    return;
+  }
+  const H = makeClient(`ws://127.0.0.1:${port}/ws`);
+  const M = makeClient(`ws://127.0.0.1:${port}/ws`);
+  const orderOf = (m) => m.room.queue.items.map((it) => it.canonical.title).join(',');
+  try {
+    await Promise.all([H.open(), M.open()]);
+    H.send({ type: 'room.create', name: '房主' });
+    const sH = await H.wait((m) => m.type === 'room.state' && m.you, 4000, 'finish create');
+    const code = sH.room.code;
+    M.send({ type: 'room.join', code, name: '听众' });
+    await M.wait((m) => m.type === 'room.state' && m.you, 4000, 'finish join');
+    await H.wait((m) => m.type === 'room.state' && m.room.members.length === 2, 4000, 'finish join host');
+
+    M.drain();
+    M.send({ type: 'queue.add', opId: 'fin-add1', place: 'tail', items: [{ title: 'A' }, { title: 'B' }, { title: 'C' }, { title: 'D' }] });
+    await M.wait((m) => m.type === 'queue.added' && m.opId === 'fin-add1', 4000, 'finish add ack');
+    const sAdd = await M.wait((m) => m.type === 'room.state' && m.room.queue.items.length === 4, 4000, 'finish add state');
+    const ids = sAdd.room.queue.items.map((it) => it.queueId);
+
+    M.drain();
+    M.send({ type: 'queue.play', queueId: ids[0], opId: 'fin-play1' });
+    await M.wait((m) => m.type === 'room.state' && m.room.currentQueueId === ids[0], 4000, 'finish play A');
+    M.drain();
+    M.send({ type: 'queue.move', queueId: ids[3], where: 'top', opId: 'fin-top1' });
+    const sTop = await M.wait((m) => m.type === 'room.state' && orderOf(m) === 'A,D,B,C', 4000, 'finish top below current');
+    check('队列:当前曲在队首时置顶 → 放到当前曲正下方(不插到正在播放的上面)',
+      orderOf(sTop) === 'A,D,B,C' && sTop.room.currentQueueId === ids[0]);
+
+    M.drain();
+    M.send({ type: 'queue.play', queueId: ids[2], opId: 'fin-play2' });
+    await M.wait((m) => m.type === 'room.state' && m.room.currentQueueId === ids[2], 4000, 'finish play C');
+    M.drain();
+    M.send({ type: 'queue.move', queueId: ids[1], where: 'top', opId: 'fin-top2' });
+    const sTop2 = await M.wait((m) => m.type === 'room.state' && orderOf(m) === 'B,A,D,C', 4000, 'finish top current not first');
+    check('队列:当前曲不在队首时置顶 → 仍放到队首',
+      orderOf(sTop2) === 'B,A,D,C' && sTop2.room.currentQueueId === ids[2]);
+
+    M.drain();
+    M.send({ type: 'queue.clear', opId: 'fin-clear' });
+    await M.wait((m) => m.type === 'room.state' && m.room.queue.items.length === 0, 4000, 'finish clear');
+    M.drain();
+    M.send({ type: 'queue.add', opId: 'fin-add2', place: 'tail', items: [{ title: 'A' }, { title: 'B' }, { title: 'C' }] });
+    await M.wait((m) => m.type === 'queue.added' && m.opId === 'fin-add2', 4000, 'finish add2 ack');
+    const sAdd2 = await M.wait((m) => m.type === 'room.state' && m.room.queue.items.length === 3, 4000, 'finish add2 state');
+    const ids2 = sAdd2.room.queue.items.map((it) => it.queueId);
+    M.drain();
+    M.send({ type: 'queue.play', queueId: ids2[0], opId: 'fin-play3' });
+    await M.wait((m) => m.type === 'room.state' && m.room.currentQueueId === ids2[0], 4000, 'finish play A2');
+    H.drain();
+    H.send({ type: 'playback.finished', queueId: ids2[0] });
+    const sF1 = await H.wait((m) => m.type === 'room.state' && m.room.queue.items.length === 2 && m.room.currentQueueId === ids2[1], 4000, 'finish A removed');
+    check('播完剔除:自然播完的当前曲从队列移除,当前接到下一首',
+      orderOf(sF1) === 'B,C' && sF1.room.playing === true);
+    H.drain();
+    H.send({ type: 'playback.finished', queueId: ids2[1] });
+    const sF2 = await H.wait((m) => m.type === 'room.state' && m.room.queue.items.length === 1 && m.room.currentQueueId === ids2[2], 4000, 'finish B removed');
+    check('播完剔除:下一首播完同样移除并接位', orderOf(sF2) === 'C');
+    H.drain();
+    H.send({ type: 'playback.finished', queueId: ids2[2] });
+    const sF3 = await H.wait((m) => m.type === 'room.state' && m.room.queue.items.length === 0 && m.room.currentQueueId === null, 4000, 'finish C removed');
+    check('播完剔除:最后一首播完后队列清空并停止(不绕回开头)',
+      sF3.room.playing === false && sF3.room.playback === null);
+
+    M.drain();
+    M.send({ type: 'queue.add', opId: 'fin-addX', place: 'tail', items: [{ title: 'X' }] });
+    const sAddX = await M.wait((m) => m.type === 'room.state' && m.room.queue.items.length === 1, 4000, 'finish add X');
+    const xId = sAddX.room.queue.items[0].queueId;
+    M.drain();
+    M.send({ type: 'queue.play', queueId: xId, opId: 'fin-playX' });
+    await M.wait((m) => m.type === 'room.state' && m.room.currentQueueId === xId, 4000, 'finish play X');
+    M.drain();
+    M.send({ type: 'playback.finished', queueId: xId });
+    const forbidden = await M.wait((m) => m.type === 'error' && m.code === 'forbidden', 4000, 'finish non-host');
+    check('播完剔除:非房主上报 playback.finished 被拒(forbidden)', forbidden.code === 'forbidden');
+  } catch (e) {
+    check('播完剔除/置顶测试:执行异常', false, e.message);
+  } finally {
+    H.close();
+    M.close();
+    await sleep(100);
+    try { await svc.stop(); } catch { /* ignore */ }
+  }
+}
+
 async function testStandalone() {
   const port = 3198;
   const entry = path.join(__dirname, '..', 'party', 'server.js');
@@ -528,6 +620,7 @@ async function testStandalone() {
 (async () => {
   await testProtocol();
   await testQueueOps();
+  await testQueueFinishAndTop();
   await testLimits();
   await testM3Features();
   await testStandalone();

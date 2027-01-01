@@ -2832,6 +2832,25 @@ async function newTarget() {
       check('S47 队列:首/末位再点置顶置底只提示、不改队列',
         noop === '队列歌一,队列歌二,队列歌三');
 
+      // 当前曲在队首时点另一首「置顶」:放到当前曲正下方(成为下一首),不插到正在播放的上面
+      await ev("document.querySelectorAll('#queue-view [data-i] .q-top')[2].click()");
+      const topBelow = await poll(`(async()=>{const {player}=await import('/js/player.js');
+        return player.getQueue().map(s=>s.name).join(',')==='队列歌一,队列歌三,队列歌二'
+          && player.index===0 && player.getCurrent()?.name==='队列歌一';})()`, 5000);
+      const topBelowToast = await ev("[...document.querySelectorAll('.toast')].map(t=>t.textContent).join('|')");
+      check('S47 队列:当前曲在队首时「置顶」→ 放到它下面(不盖到正在播放曲上方)',
+        topBelow === true && topBelowToast.includes('队列歌三') && topBelowToast.includes('已置顶'),
+        JSON.stringify({ topBelow, topBelowToast }));
+
+      // 复原成 一/二/三 再继续后面的拖拽断言
+      await ev(`(async()=>{const {player}=await import('/js/player.js');
+        player.restoreQueue([
+          {localId:'q1', local:true, name:'队列歌一', artists:'甲', duration:120},
+          {localId:'q2', local:true, name:'队列歌二', artists:'乙', duration:120},
+          {localId:'q3', local:true, name:'队列歌三', artists:'丙', duration:120},
+        ], 0); return true;})()`);
+      await poll("document.querySelectorAll('#queue-view [data-i]').length === 3", 4000);
+
       // 整行可拖 + 方向语义(2026-12 先生两轮要求):在「歌名」上按下、向下拖一格 → 与下一行换位。
       // 移动规则是「向上拖上移 / 向下拖下移」,不再看指针压在哪一行上 ——
       // 所以这里只移动一个行高,断言的也只是一次相邻换位

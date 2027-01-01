@@ -692,7 +692,11 @@ function createPartyService(options = {}) {
     if (idx < 0) return queueReject(conn, opId, 'not_found');
     let to = -1;
     if (Number.isInteger(msg.toIndex)) to = msg.toIndex;
-    else if (msg.where === 'top') to = 0;
+    else if (msg.where === 'top') {
+      const curIdx = room.currentQueueId ? queueIndex(room, room.currentQueueId) : -1;
+      // 当前播放曲就在队首时:置顶放到它正下方(下一首),不插到正在播放的上面
+      to = curIdx === 0 && idx !== 0 ? 1 : 0;
+    }
     else if (msg.where === 'bottom') to = room.queue.length - 1;
     else if (msg.where === 'up') to = idx - 1;
     else if (msg.where === 'down') to = idx + 1;
@@ -811,6 +815,31 @@ function createPartyService(options = {}) {
       changed = true;
     }
     if (changed) broadcastState(room);
+    return undefined;
+  }
+
+  /** 房主上报「自然播完」:把这首从队列剔除;若它是当前曲则顺序接下一首,到队尾即停(不绕回开头) */
+  function handlePlaybackFinished(conn, member, room, msg) {
+    if (room.hostId !== member.id) return fail(conn, 'forbidden', '只有房主可以上报播放完成');
+    const queueId = String(msg.queueId || '');
+    const idx = queueIndex(room, queueId);
+    if (idx < 0) return undefined; // 已被移除/已被切走,忽略过期的完成回报
+    const wasCurrent = room.currentQueueId === queueId;
+    room.queue.splice(idx, 1);
+    room.queueRev += 1;
+    if (wasCurrent) {
+      let nextId = null;
+      for (let k = idx; k < room.queue.length; k += 1) {
+        if (room.queue[k].status !== 'failed') { nextId = room.queue[k].queueId; break; }
+      }
+      room.currentQueueId = nextId;
+      room.playback = null;
+      if (!nextId) {
+        room.playing = false;
+        room.lyrics = null;
+      }
+    }
+    broadcastState(room);
     return undefined;
   }
 
@@ -1045,6 +1074,7 @@ function createPartyService(options = {}) {
     if (msg.type === 'playback.next') return handlePlaybackStep(conn, member, room, msg, 1);
     if (msg.type === 'playback.prev') return handlePlaybackStep(conn, member, room, msg, -1);
     if (msg.type === 'playback.report') return handlePlaybackReport(conn, member, room, msg);
+    if (msg.type === 'playback.finished') return handlePlaybackFinished(conn, member, room, msg);
     if (msg.type === 'playback.seek') return handlePlaybackSeek(conn, member, room, msg);
     if (msg.type === 'lyrics.update') return handleLyricsUpdate(conn, member, room, msg);
     if (msg.type === 'signal') return handleSignal(conn, member, room, msg);
