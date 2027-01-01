@@ -403,15 +403,20 @@ function createPartyService(options = {}) {
     };
   }
 
+  function stateFor(member, mirror) {
+    const room = member.room;
+    const you = { id: member.id, isHost: member.id === room.hostId };
+    if (mirror) you.mirror = true;
+    // 房主主连接的 state 带镜像凭据(只发给房主本人;房间页凭它复用房主成员身份,不占位置)
+    else if (member.mirrorToken) you.mirrorToken = member.mirrorToken;
+    return { type: 'room.state', you, room: publicRoom(room), serverTs: Date.now() };
+  }
+
   function sendStateTo(member) {
     const room = member.room;
     if (!room) return;
-    member.ws.send({
-      type: 'room.state',
-      you: { id: member.id, isHost: member.id === room.hostId },
-      room: publicRoom(room),
-      serverTs: Date.now(),
-    });
+    member.ws.send(stateFor(member, false));
+    for (const mc of member.mirrors || []) mc.ws.send(stateFor(member, true));
   }
 
   function broadcastState(room) {
@@ -419,7 +424,16 @@ function createPartyService(options = {}) {
   }
 
   function broadcast(room, msg) {
-    for (const m of room.members.values()) m.ws.send(msg);
+    for (const m of room.members.values()) {
+      m.ws.send(msg);
+      for (const mc of m.mirrors || []) mc.ws.send(msg);
+    }
+  }
+
+  /** 定向回执(搜索结果 / 歌单解析):同一成员的多个连接(主应用 + 房主房间页)都要收到 */
+  function deliverToMember(member, msg) {
+    member.ws.send(msg);
+    for (const mc of member.mirrors || []) mc.ws.send(msg);
   }
 
   function fail(conn, code, message, extra) {
@@ -436,14 +450,35 @@ function createPartyService(options = {}) {
     conn.member = null;
     conn.room = null;
     if (!member || !room) return;
+    if (conn.mirror) {
+      conn.mirror = false;
+      if (member.mirrors) member.mirrors.delete(conn);
+      return;
+    }
     if (room.members.get(member.id) !== member) return;
     room.members.delete(member.id);
+    // 房间页镜像连接随房主主连接一起结束(不把镜像转为新成员,免占位置)
+    if (member.mirrors && member.mirrors.size) {
+      for (const mc of [...member.mirrors]) {
+        mc.member = null;
+        mc.room = null;
+        mc.mirror = false;
+        try { mc.ws.send({ type: 'error', code: 'host_left', message: '房主已离开房间' }); } catch { /* ignore */ }
+        setTimeout(() => { try { mc.ws.close(1000); } catch { /* ignore */ } }, 200);
+      }
+      member.mirrors.clear();
+    }
     if (room.members.size === 0) {
       rooms.delete(room.code);
       return;
     }
     if (room.hostId === member.id) {
       room.hostId = room.members.values().next().value.id;
+      const nextHost = room.members.get(room.hostId);
+      if (nextHost) {
+        nextHost.mirrorToken = randHex(16);
+        if (!nextHost.mirrors) nextHost.mirrors = new Set();
+      }
       room.playback = null; // 房主离开即停播,避免残留旧曲目状态
       room.playing = false;
       room.lyrics = null;
@@ -468,6 +503,8 @@ function createPartyService(options = {}) {
       lastPlaylistAt: 0,
       lastPlaylistCatalogAt: 0,
       ws: conn.ws,
+      mirrors: new Set(),
+      mirrorToken: randHex(16),
       room: null,
     };
     const room = {
@@ -508,6 +545,7 @@ function createPartyService(options = {}) {
       lastPlaylistAt: 0,
       lastPlaylistCatalogAt: 0,
       ws: conn.ws,
+      mirrors: new Set(),
       room,
     };
     room.members.set(member.id, member);
@@ -515,6 +553,29 @@ function createPartyService(options = {}) {
     conn.room = room;
     broadcastState(room);
     if (room.lyrics) member.ws.send({ type: 'lyrics.update', ...room.lyrics });
+  }
+
+  /**
+   * 房主房间页(镜像连接):凭 room.state you.mirrorToken 复用房主成员身份。
+   * 不进 room.members(不占名额、不出现在成员列表),只是同一成员的多一个连接。
+   */
+  function handleAttach(conn, msg) {
+    if (conn.room) return fail(conn, 'already_in_room', '已经在一个房间里了');
+    const code = cleanCode(msg.code);
+    const room = rooms.get(code);
+    if (!room) return fail(conn, 'room_not_found', '房间不存在或已关闭');
+    const host = room.members.get(room.hostId);
+    const token = cleanLine(msg.token, 64);
+    if (!host || !host.mirrorToken || !token || token !== host.mirrorToken) {
+      return fail(conn, 'invalid_token', '房主凭据无效，请从 RE:KG 重新打开房间页');
+    }
+    if (!host.mirrors) host.mirrors = new Set();
+    host.mirrors.add(conn);
+    conn.member = host;
+    conn.room = room;
+    conn.mirror = true;
+    conn.ws.send(stateFor(host, true));
+    if (room.lyrics) conn.ws.send({ type: 'lyrics.update', ...room.lyrics });
   }
 
   function handleChat(conn, member, room, msg) {
@@ -817,7 +878,7 @@ function createPartyService(options = {}) {
         if (c) items.push(c);
       }
     }
-    target.ws.send({ type: 'search.result', requestId: cleanLine(msg.requestId, 64) || null, items });
+    deliverToMember(target, { type: 'search.result', requestId: cleanLine(msg.requestId, 64) || null, items });
     return undefined;
   }
 
@@ -845,7 +906,7 @@ function createPartyService(options = {}) {
       }
     }
     const totalRaw = Number(msg.total);
-    target.ws.send({
+    deliverToMember(target, {
       type: 'playlist.result',
       requestId: cleanLine(msg.requestId, 64) || null,
       name: cleanLine(msg.name, 120),
@@ -906,7 +967,7 @@ function createPartyService(options = {}) {
         sections.push({ id, title, source, items });
       }
     }
-    target.ws.send({
+    deliverToMember(target, {
       type: 'playlist.catalog.result',
       requestId: cleanLine(msg.requestId, 64) || null,
       sections,
@@ -964,6 +1025,7 @@ function createPartyService(options = {}) {
     }
     if (msg.type === 'room.create') return handleCreate(conn, msg);
     if (msg.type === 'room.join') return handleJoin(conn, msg);
+    if (msg.type === 'room.attach') return handleAttach(conn, msg);
     if (msg.type === 'room.leave') {
       leaveRoom(conn);
       conn.ws.send({ type: 'room.left' });

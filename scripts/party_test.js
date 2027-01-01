@@ -75,6 +75,8 @@ async function testProtocol() {
   }
   const A = makeClient(`ws://127.0.0.1:${port}/ws`);
   const B = makeClient(`ws://127.0.0.1:${port}/ws`);
+  let R = null;
+  let R2 = null;
   try {
     await Promise.all([A.open(), B.open()]);
     const health = await (await fetch(`http://127.0.0.1:${port}/api/party/health`)).json();
@@ -96,6 +98,36 @@ async function testProtocol() {
     const sA2 = await A.wait((m) => m.type === 'room.state' && m.room.members.length === 2, 4000, 'member broadcast');
     check('加入:成员 2 人 / 房主不变 / you 正确',
       sB.room.members.length === 2 && sB.room.hostId === sA.you.id && sB.you.isHost === false && sA2.room.members.length === 2);
+    check('建房:房主 you 带镜像凭据(不进入房间公共状态)',
+      typeof sA.you.mirrorToken === 'string' && sA.you.mirrorToken.length >= 16 && !JSON.stringify(sA.room).includes(sA.you.mirrorToken));
+    check('加入:普通成员不带镜像凭据', !('mirrorToken' in sB.you));
+
+    // 房主房间页(镜像连接):同一成员多一个连接,不占名额、不出现在成员列表
+    R = makeClient(`ws://127.0.0.1:${port}/ws`);
+    await R.open();
+    R.send({ type: 'room.attach', code, token: 'bad-token' });
+    const badToken = await R.wait((m) => m.type === 'error' && m.code === 'invalid_token', 4000, 'attach bad token');
+    check('房间页:凭据错误被拒(invalid_token)', badToken.code === 'invalid_token');
+    R.send({ type: 'room.attach', code, token: sA.you.mirrorToken });
+    const sR = await R.wait((m) => m.type === 'room.state' && m.you, 4000, 'attach state');
+    check('房间页:复用房主成员身份,不占名额也不重复成员',
+      sR.you.mirror === true && sR.you.id === sA.you.id && sR.you.isHost === true && sR.room.members.length === 2,
+      JSON.stringify({ you: sR.you, n: sR.room.members.length }));
+    A.drain();
+    R.send({ type: 'chat.send', text: '房间页发言' });
+    const chatR = await A.wait((m) => m.type === 'chat.new' && m.message?.text === '房间页发言', 4000, 'mirror chat');
+    const chatR2 = await R.wait((m) => m.type === 'chat.new' && m.message?.text === '房间页发言', 4000, 'mirror echo');
+    check('房间页:以房主身份操作并收到广播(聊天名字为房主)',
+      chatR.message?.name === '房主' && chatR.message?.from === sA.you.id && chatR2.message?.text === '房间页发言');
+    B.drain();
+    A.drain();
+    R.send({ type: 'room.leave' });
+    await R.wait((m) => m.type === 'room.left', 4000, 'mirror leave');
+    let stateAfterMirror = null;
+    try { stateAfterMirror = await B.wait((m) => m.type === 'room.state', 400); } catch { /* 无成员变化广播 */ }
+    check('房间页:离开不影响房间成员', !stateAfterMirror || stateAfterMirror.room.members.length === 2);
+    R.close();
+    A.drain(); B.drain();
 
     B.send({ type: 'chat.send', text: '大家好' });
     const chat = await A.wait((m) => m.type === 'chat.new', 4000, 'chat broadcast');
@@ -158,14 +190,25 @@ async function testProtocol() {
     check('播放:晚加入者 room.state 带 playback', sC.room.playback?.title === '测试歌曲' && sC.room.playback?.playing === true);
     C.close();
 
+    R2 = makeClient(`ws://127.0.0.1:${port}/ws`);
+    await R2.open();
+    R2.send({ type: 'room.attach', code, token: sA.you.mirrorToken });
+    const sR2 = await R2.wait((m) => m.type === 'room.state' && m.you, 4000, 'attach state2');
+    check('房间页:房主凭据可再次进入(重开房间页)', sR2.you?.mirror === true && sR2.room.members.length === 2);
     A.close();
+    const hostLeft = await R2.wait((m) => m.type === 'error' && m.code === 'host_left', 4000, 'mirror host_left');
+    check('房间页:房主主连接断开后收到 host_left', hostLeft.code === 'host_left');
     const afterHostLeave = await B.wait(
       (m) => m.type === 'room.state' && m.room.hostId === sB.you.id, 4000, 'host transfer');
     check('房主离开:自动转移给下一位', afterHostLeave.room.hostId === sB.you.id && afterHostLeave.you.isHost === true);
+    check('房主离开:新 host 的 state 带新的镜像凭据',
+      typeof afterHostLeave.you.mirrorToken === 'string' && afterHostLeave.you.mirrorToken !== sA.you.mirrorToken);
     check('播放:房主离开后 playback 清空', afterHostLeave.room.playback === null);
   } catch (e) {
     check('协议测试:执行异常', false, e.message);
   } finally {
+    if (R) R.close();
+    if (R2) R2.close();
     A.close();
     B.close();
     await sleep(100);
@@ -353,6 +396,13 @@ async function testLimits() {
     E.send({ type: 'room.join', code, name: '三号' });
     const full = await E.wait((m) => m.type === 'error', 4000, 'room full');
     check('人数上限:超过 2 人被拒(room_full)', full.code === 'room_full');
+    const F = makeClient(`ws://127.0.0.1:${port}/ws`);
+    clients.push(F);
+    await F.open();
+    F.send({ type: 'room.attach', code, token: sc.you.mirrorToken });
+    const sf = await F.wait((m) => m.type === 'room.state' && m.you, 4000, 'mirror attach full');
+    check('房间页:满员房间仍可挂房主镜像(不占名额)',
+      sf.you?.mirror === true && sf.you?.id === sc.you.id && sf.room.members.length === 2);
 
     C.send({ type: 'queue.add', opId: 'q1', canonical: { title: '1' } });
     await C.wait((m) => m.type === 'room.state' && m.room.queue.items.length === 1, 4000, 'add1');

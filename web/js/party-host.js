@@ -72,6 +72,7 @@ export class PartyHost {
     this.iceServers = [];
     this.catalogRefs = new Map();    // 房间导入歌单:短 ref -> 宿主侧歌单描述
     this._catalogSeq = 0;
+    this.mirrorToken = null;         // 房主镜像凭据(房间页复用房主成员身份,不占位置)
     // 房主切换「AI 译文」开关时,重发当前曲目歌词(房间页跟随单人版)
     if (typeof window !== 'undefined') {
       window.addEventListener('vkg-trans-changed', () => this._onTransChanged());
@@ -101,6 +102,7 @@ export class PartyHost {
       members: Array.isArray(this.room?.members) ? this.room.members.map((m) => ({ id: m.id, name: m.name, isHost: m.isHost })) : [],
       peers: this.peers.size,
       name: this.name,
+      hostToken: this.room && this.you && this.room.hostId === this.you.id ? (this.mirrorToken || null) : null,
       stream: this.stream ? this.stream.getAudioTracks().length : 0,
       playing: !!this.room?.playing,
       currentQueueId: this.room?.currentQueueId || null,
@@ -222,6 +224,7 @@ export class PartyHost {
     if (msg.type === 'room.state') {
       this.room = msg.room || null;
       this.you = msg.you || null;
+      this.mirrorToken = msg.you && msg.you.isHost && msg.you.mirrorToken ? String(msg.you.mirrorToken) : null;
       if (Array.isArray(msg.room?.iceServers)) this.iceServers = msg.room.iceServers;
       if (this._pendingState) {
         clearTimeout(this._stateTimer);
@@ -927,6 +930,7 @@ export class PartyHost {
     this._lyricsKey = null;
     this.catalogRefs.clear();
     this._catalogSeq = 0;
+    this.mirrorToken = null;
     if (this._pendingState) {
       clearTimeout(this._stateTimer);
       const p = this._pendingState;

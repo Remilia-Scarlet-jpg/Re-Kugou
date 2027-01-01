@@ -3,6 +3,15 @@
   'use strict';
   const $ = (id) => document.getElementById(id);
   const params = new URLSearchParams(location.search);
+  // 房主房间页凭据:复用房主成员身份(不新增成员/不占位置);取走后从地址栏移除,邀请链接不带它
+  let hostToken = String(params.get('hostToken') || '').slice(0, 64);
+  if (hostToken) {
+    try {
+      const clean = new URL(location.href);
+      clean.searchParams.delete('hostToken');
+      history.replaceState(null, '', clean.toString());
+    } catch { /* ignore */ }
+  }
   const ui = {
     nameInput: $('nameInput'),
     codeInput: $('codeInput'),
@@ -134,6 +143,8 @@
     no_host: '房主不在房间',
     invalid: '请求内容不合法',
     forbidden: '没有权限',
+    invalid_token: '房主房间页凭据已失效，请从 RE:KG 重新打开房间页',
+    host_left: '房主已离开房间',
   };
 
   function toast(text) {
@@ -354,7 +365,10 @@
         return;
       }
       reconnecting = true;
-      if (!sendRaw({ type: 'room.join', code, name: selfName || '游客' })) scheduleReconnect();
+      const enter = hostToken
+        ? { type: 'room.attach', code, token: hostToken }
+        : { type: 'room.join', code, name: selfName || '游客' };
+      if (!sendRaw(enter)) scheduleReconnect();
     }, delay);
   }
 
@@ -527,6 +541,11 @@
       return;
     }
     if (msg.type === 'error') {
+      if (hostToken && (msg.code === 'host_left' || (reconnecting && (msg.code === 'room_not_found' || msg.code === 'room_full' || msg.code === 'invalid_token' || msg.code === 'forbidden')))) {
+        toast(ERROR_TEXT[msg.code] || '房主房间页连接已失效');
+        resetToLobby();
+        return;
+      }
       if ((msg.code === 'room_not_found' || msg.code === 'room_full') && reconnecting) {
         reconnecting = false;
         toast(ERROR_TEXT[msg.code] || '房间不存在或已关闭');
@@ -575,6 +594,7 @@
     reconnectAttempts = 0;
     reconnecting = false;
     iceServers = [];
+    hostToken = '';
     lyrics = null;
     lyricIdx = -1;
     progressBase = { position: 0, at: 0, duration: 0, playing: false };
@@ -1273,6 +1293,7 @@
 
   // ---------- 大厅 / 房间操作 ----------
   async function doCreate() {
+    hostToken = '';
     const name = ui.nameInput.value.trim() || guestName();
     ui.nameInput.value = name;
     selfName = name;
@@ -1289,6 +1310,7 @@
   }
 
   async function doJoin() {
+    hostToken = '';
     const code = ui.codeInput.value.trim().toUpperCase();
     if (code.length !== 6) {
       toast('请输入 6 位房间码');
@@ -1308,6 +1330,26 @@
       return;
     }
     sendRaw({ type: 'room.join', code, name });
+  }
+
+  /** 房主房间页:凭主应用给的 hostToken 作为房主镜像进入(不占名额、不新增成员) */
+  async function doAttach() {
+    if (!hostToken) return;
+    const code = (params.get('code') || ui.codeInput.value || '').trim().toUpperCase().slice(0, 6);
+    if (code.length !== 6) {
+      toast('缺少 6 位房间码');
+      return;
+    }
+    reconnectAttempts = 0;
+    reconnecting = false;
+    try {
+      await connect();
+    } catch (e) {
+      ui.lobbyNote.textContent = String(e.message || e);
+      toast('连不上房间服务，请确认已开启联机听歌服务');
+      return;
+    }
+    sendRaw({ type: 'room.attach', code, token: hostToken });
   }
 
   function inviteUrl() {
@@ -1452,7 +1494,8 @@
   const qCode = (params.get('code') || '').toUpperCase().slice(0, 6);
   if (qName) ui.nameInput.value = qName;
   if (qCode) ui.codeInput.value = qCode;
-  if (qCode && qName) setTimeout(() => ui.joinBtn.click(), 0);
+  if (qCode && hostToken) setTimeout(doAttach, 0);
+  else if (qCode && qName) setTimeout(() => ui.joinBtn.click(), 0);
 
   setInterval(() => {
     if (ws && ws.readyState === WebSocket.OPEN) sendRaw({ type: 'ping', t: Date.now() });

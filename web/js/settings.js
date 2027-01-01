@@ -722,8 +722,12 @@ async function openPartyPage() {
     url = new URL(base);
     const hs = partyHost.getState();
     const baseName = await partyAccountName();
-    url.searchParams.set('name', hs.active ? `${baseName}（房间页）` : baseName);
+    const hostToken = hs.active && hs.hostToken ? String(hs.hostToken) : '';
+    url.search = '';
+    url.searchParams.set('name', hs.active && !hostToken ? `${baseName}（房间页）` : baseName);
     if (hs.active && hs.code) url.searchParams.set('code', hs.code);
+    // 房主房间页凭据:复用房主成员身份,不新增成员、不占名额(邀请链接不含该参数)
+    if (hostToken) url.searchParams.set('hostToken', hostToken);
   } catch {
     toastFn('房间地址无效', true);
     return;
