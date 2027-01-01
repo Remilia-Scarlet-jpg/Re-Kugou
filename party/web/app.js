@@ -1090,7 +1090,7 @@
 
   function closeImport() {
     if (ui.importModal) ui.importModal.hidden = true;
-    importReqId = null;
+    if (importReqId) { settleRequest(importReqId); importReqId = null; }
     if (importCatalogReqId) { settleRequest(importCatalogReqId); importCatalogReqId = null; }
     importItems = [];
     importName = '';

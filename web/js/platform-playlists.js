@@ -283,7 +283,7 @@ async function getAllQq() {
       for (const p of list) if (add(p, false)) got += 1;
       const addedNow = out.length - before;
       const total = Number(data.total) || 0;
-      if (!list.length || list.length < 100 || (total && got >= total) || !addedNow) break;
+      if (!list.length || !addedNow || (total ? got >= total : list.length < 100)) break;
     }
   } catch { /* ignore */ }
   return out;
