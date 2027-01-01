@@ -10,6 +10,7 @@ import { getQueueLimit, setQueueLimit, QUEUE_LIMIT_MIN, QUEUE_LIMIT_MAX, QUEUE_L
 import { fetchUpdateInfo } from './update.js';
 import { getUserDetail } from './api.js';
 import { partyHost } from './party-host.js';
+import { CONFIG } from './config.js';
 import {
   ACTIONS, getBindings, setBinding, resetBindings, comboLabel,
   beginCapture, onChange, initKeybindings, actionName,
@@ -321,6 +322,7 @@ function saveQueueLimit() {
 // ---------- 联机听歌 · 独立房间服务(默认关闭,开启才监听 3006) ----------
 const PARTY_KEY = 'vmp.party.v1';
 const PARTY_PORT = 3006;
+const PARTY_PUBLIC_URL = normalizePartyPublicUrl(CONFIG.PARTY_PUBLIC_URL) || '';
 let partyHostBound = false;
 let tunnelState = { ok: true, running: false, starting: false, url: '', error: '' };
 let tunnelBusy = false;
@@ -340,15 +342,30 @@ function normalizePartyPublicUrl(raw) {
 function readPartyPrefs() {
   try {
     const s = JSON.parse(localStorage.getItem(PARTY_KEY) || 'null');
+    const publicUrl = s ? normalizePartyPublicUrl(s.publicUrl) : '';
+    const hasFlag = !!(s && typeof s.usePublicServer === 'boolean');
     return {
       enabled: !!(s && s.enabled),
       mode: s && s.mode === 'lan' ? 'lan' : 'local',
-      publicUrl: s ? normalizePartyPublicUrl(s.publicUrl) : '',
+      publicUrl,
       autoTunnel: !!(s && s.autoTunnel),
+      // 新版本默认走 RE:KG 公共服务器;旧存储若已填自定义公网地址则继续用它
+      usePublicServer: hasFlag ? !!s.usePublicServer : !publicUrl,
     };
   } catch {
-    return { enabled: false, mode: 'local', publicUrl: '', autoTunnel: false };
+    return { enabled: false, mode: 'local', publicUrl: '', autoTunnel: false, usePublicServer: true };
   }
+}
+
+function usingPublicParty(prefs) {
+  const p = prefs || readPartyPrefs();
+  return !!p.usePublicServer && !!PARTY_PUBLIC_URL;
+}
+
+function partyHostingReady(prefs) {
+  const p = prefs || readPartyPrefs();
+  if (usingPublicParty(p)) return !!p.enabled;
+  return !!((window.__APP_PARTY && window.__APP_PARTY.running) || p.publicUrl);
 }
 
 function writePartyPrefs(prefs) {
@@ -367,13 +384,26 @@ async function partyApi(action, body) {
 function renderPartyState(prefs, st) {
   const publicUrl = prefs.publicUrl ?? readPartyPrefs().publicUrl;
   const autoTunnel = prefs.autoTunnel ?? readPartyPrefs().autoTunnel;
+  const usePublic = usingPublicParty(prefs);
   if (el.partyEnabled) el.partyEnabled.checked = !!prefs.enabled;
+  if (el.partyUsePublic) el.partyUsePublic.checked = usePublic;
   if (el.partyMode) el.partyMode.value = prefs.mode;
   if (el.partyPublic && document.activeElement !== el.partyPublic) el.partyPublic.value = publicUrl || '';
   if (el.partyTunnelAuto) el.partyTunnelAuto.checked = !!autoTunnel;
+  if (el.partyLocalControls) el.partyLocalControls.hidden = usePublic;
+  if (el.partyPublicModeHint) {
+    el.partyPublicModeHint.hidden = !usePublic;
+    if (usePublic && PARTY_PUBLIC_URL) {
+      el.partyPublicModeHint.textContent = `公共服务器地址固定：${PARTY_PUBLIC_URL}（免配置；空闲 15 分钟会休眠，首次建房可能需等待约 1 分钟唤醒；房间在内存，重启即清空；音频仍走 P2P/TURN）`;
+    }
+  }
   const running = !!(st && st.running);
   if (el.partyState) {
-    if (running) {
+    if (usePublic) {
+      el.partyState.textContent = prefs.enabled
+        ? `公共服务器 · ${PARTY_PUBLIC_URL}`
+        : '未开启（公共服务器模式，勾选启用后可创建房间）';
+    } else if (running) {
       const urls = [st.url, ...(Array.isArray(st.lanUrls) ? st.lanUrls : [])].filter(Boolean);
       el.partyState.textContent = `运行中 · ${[...new Set(urls)].join('　')}`;
     } else if (prefs.enabled) {
@@ -382,8 +412,17 @@ function renderPartyState(prefs, st) {
       el.partyState.textContent = '未开启（关闭时不监听端口）';
     }
   }
-  if (el.partyOpen) el.partyOpen.disabled = !(running || !!publicUrl);
-  window.__APP_PARTY = { enabled: !!prefs.enabled, mode: prefs.mode, running, status: st || null, publicUrl: publicUrl || '', autoTunnel: !!autoTunnel };
+  const canOpen = running || !!publicUrl || (usePublic && !!prefs.enabled);
+  if (el.partyOpen) el.partyOpen.disabled = !canOpen;
+  window.__APP_PARTY = {
+    enabled: !!prefs.enabled,
+    mode: prefs.mode,
+    running,
+    usePublicServer: usePublic,
+    status: st || null,
+    publicUrl: usePublic ? PARTY_PUBLIC_URL : (publicUrl || ''),
+    autoTunnel: usePublic ? false : !!autoTunnel,
+  };
   updatePartyHostUi();
   renderTunnelUi();
 }
@@ -392,7 +431,11 @@ async function refreshPartyState({ autoStart = false } = {}) {
   const prefs = readPartyPrefs();
   let st = null;
   try { st = await partyApi('status'); } catch { renderPartyState(prefs, null); return null; }
-  if (prefs.enabled && !st.running && autoStart) {
+  // 公共服务器模式不需要本机 3006;旧版本留下的本机服务顺手停掉
+  if (usingPublicParty(prefs) && st && st.running) {
+    try { st = await partyApi('stop'); } catch { /* 状态会在下面照常渲染 */ }
+  }
+  if (prefs.enabled && !st.running && autoStart && !usingPublicParty(prefs)) {
     try { st = await partyApi('start', { mode: prefs.mode }); } catch { /* 状态行会显示未运行 */ }
   }
   renderPartyState(prefs, st);
@@ -406,6 +449,17 @@ async function onPartyToggle() {
   const mode = el.partyMode?.value === 'lan' ? 'lan' : 'local';
   const prefs = { ...readPartyPrefs(), enabled, mode };
   writePartyPrefs(prefs);
+  if (usingPublicParty(prefs)) {
+    if (!enabled && partyHost.getState().active) partyHost.leave();
+    // 公共服务器模式不启动本机 3006;若之前本机服务/隧道还在跑,顺手停掉
+    try { await partyApi('stop'); } catch { /* ignore */ }
+    await fetchTunnelStatus();
+    let st = null;
+    try { st = await partyApi('status'); } catch { /* ignore */ }
+    renderPartyState(prefs, st);
+    toastFn(enabled ? '联机听歌已开启（RE:KG 公共服务器）' : '联机听歌已关闭');
+    return;
+  }
   try {
     if (!enabled && partyHost.getState().active) partyHost.leave();
     const st = await partyApi(enabled ? 'start' : 'stop', enabled ? { mode } : {});
@@ -433,6 +487,10 @@ async function onPartyToggle() {
 async function onPartyModeChange() {
   const mode = el.partyMode?.value === 'lan' ? 'lan' : 'local';
   const prefs = readPartyPrefs();
+  if (usingPublicParty(prefs)) {
+    renderPartyState(prefs, window.__APP_PARTY?.status || null);
+    return;
+  }
   writePartyPrefs({ ...prefs, mode });
   if (!prefs.enabled) {
     renderPartyState({ ...prefs, enabled: false, mode }, null);
@@ -457,6 +515,7 @@ async function onPartyModeChange() {
 
 function onPartyPublicChange() {
   if (!el.partyPublic) return;
+  if (usingPublicParty(readPartyPrefs())) return; // 公共服务器模式下该输入框隐藏
   const raw = el.partyPublic.value.trim();
   const prefs = readPartyPrefs();
   if (!raw) {
@@ -479,9 +538,47 @@ function onPartyPublicChange() {
   toastFn(`公网地址已保存：${url}`);
 }
 
+async function onPartyUsePublicChange() {
+  const prefs = readPartyPrefs();
+  const usePublicServer = !!(el.partyUsePublic && el.partyUsePublic.checked);
+  if (usePublicServer === prefs.usePublicServer) return;
+  if (partyHost.getState().active) partyHost.leave();
+  const next = { ...prefs, usePublicServer };
+  writePartyPrefs(next);
+  if (usePublicServer) {
+    try { await partyApi('stop'); } catch { /* ignore */ }
+    await fetchTunnelStatus();
+  } else if (next.enabled) {
+    // 切回本机模式时,已开启则顺带启动本机 party 服务
+    try {
+      const st = await partyApi('start', { mode: next.mode });
+      if (!st || !st.ok) {
+        writePartyPrefs({ ...next, usePublicServer: true });
+        renderPartyState({ ...next, usePublicServer: true }, window.__APP_PARTY?.status || null);
+        toastFn(`切换到本机失败，已保留公共服务器模式：${(st && st.error) || '未知错误'}`, true);
+        return;
+      }
+    } catch {
+      writePartyPrefs({ ...next, usePublicServer: true });
+      renderPartyState({ ...next, usePublicServer: true }, window.__APP_PARTY?.status || null);
+      toastFn('切换到本机失败，已保留公共服务器模式', true);
+      return;
+    }
+    await fetchTunnelStatus();
+    maybeAutoTunnel();
+  } else {
+    await fetchTunnelStatus();
+  }
+  let st = null;
+  try { st = await partyApi('status'); } catch { /* ignore */ }
+  renderPartyState(next, st);
+  toastFn(usePublicServer ? '已切换到 RE:KG 公共服务器（免配置）' : '已切换到本机 / 自定义公网地址');
+}
+
 // ---------- 联机听歌 · 自动公网隧道(Cloudflare Quick Tunnel) ----------
 function partyPublicBase() {
   const prefs = readPartyPrefs();
+  if (usingPublicParty(prefs)) return PARTY_PUBLIC_URL;
   if (prefs.publicUrl) return prefs.publicUrl;
   if (tunnelState && tunnelState.running && tunnelState.url) return tunnelState.url;
   return '';
@@ -513,6 +610,10 @@ function renderTunnelUi() {
 }
 
 async function startPartyTunnel(auto = false) {
+  if (usingPublicParty()) {
+    if (!auto) toastFn('当前使用公共服务器，无需启动隧道', true);
+    return;
+  }
   if (!(window.__APP_PARTY && window.__APP_PARTY.running)) {
     if (!auto) toastFn('请先开启联机听歌服务', true);
     return;
@@ -552,6 +653,7 @@ async function stopPartyTunnel() {
 
 function maybeAutoTunnel() {
   const prefs = readPartyPrefs();
+  if (usingPublicParty(prefs)) return;
   if (!prefs.enabled || !prefs.autoTunnel) return;
   if (prefs.publicUrl) return; // 手动公网地址优先,不自动开隧道
   if (!(window.__APP_PARTY && window.__APP_PARTY.running)) return;
@@ -604,6 +706,10 @@ async function partyAccountName() {
 async function openPartyPage() {
   const st = window.__APP_PARTY && window.__APP_PARTY.status;
   const prefs = readPartyPrefs();
+  if (usingPublicParty(prefs) && !prefs.enabled) {
+    toastFn('请先勾选「启用联机听歌」', true);
+    return;
+  }
   const publicBase = partyPublicBase();
   if (!publicBase && (!st || !st.running)) {
     toastFn('请先开启联机听歌服务，或在设置里填写公网地址', true);
@@ -640,14 +746,37 @@ async function openPartyPage() {
 // ---------- 联机听歌 · 房主端(M1:创建房间 + WebRTC 推流 + 邀请链接) ----------
 function partyServiceWsUrl() {
   const prefs = readPartyPrefs();
-  if (prefs.publicUrl) {
+  const remote = usingPublicParty(prefs) ? PARTY_PUBLIC_URL : prefs.publicUrl;
+  if (remote) {
     try {
-      const u = new URL(prefs.publicUrl);
+      const u = new URL(remote);
       return `${u.protocol === 'https:' ? 'wss' : 'ws'}://${u.host}/ws`;
     } catch { /* 回退本机 */ }
   }
   const port = window.__APP_PARTY?.status?.port || PARTY_PORT;
   return `ws://127.0.0.1:${port}/ws`;
+}
+
+// Render 免费实例空闲 15 分钟后休眠,约 1 分钟唤醒;用 /api/party/health 轮询唤醒后再建房。
+// 主应用页面的 Origin(http://localhost:3001)在 party 服务的 health CORS 白名单里。
+async function wakePublicPartyServer(timeoutMs = 90000) {
+  if (!PARTY_PUBLIC_URL) return false;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 12000);
+    try {
+      const res = await fetch(`${PARTY_PUBLIC_URL}/api/party/health?wake=${Date.now()}`, { cache: 'no-store', signal: ctrl.signal });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data && data.ok && data.service === 'rekg-party') return true;
+    } catch { /* 休眠中或还在唤醒 */ } finally {
+      clearTimeout(timer);
+    }
+    const left = deadline - Date.now();
+    if (left <= 0) break;
+    await new Promise((r) => setTimeout(r, Math.min(3000, left)));
+  }
+  return false;
 }
 
 function partyInviteUrl() {
@@ -673,7 +802,7 @@ function updatePartyHostUi() {
       ? `房间 ${hs.code} · ${hs.members.length} 人 · ${hs.peers} 路音频已连接`
       : '未创建房间';
   }
-  const hostingReady = !!((window.__APP_PARTY && window.__APP_PARTY.running) || readPartyPrefs().publicUrl);
+  const hostingReady = partyHostingReady();
   if (el.partyHostStart) el.partyHostStart.disabled = !hostingReady || hs.active;
   if (el.partyHostStop) el.partyHostStop.hidden = !hs.active;
   if (el.partyCopyInvite) el.partyCopyInvite.disabled = !(hs.active && hs.code);
@@ -682,8 +811,9 @@ function updatePartyHostUi() {
 }
 
 async function startPartyHost() {
-  if (!((window.__APP_PARTY && window.__APP_PARTY.running) || readPartyPrefs().publicUrl)) {
-    toastFn('请先开启联机听歌服务，或在设置里填写公网地址', true);
+  const prefs = readPartyPrefs();
+  if (!partyHostingReady(prefs)) {
+    toastFn(usingPublicParty(prefs) ? '请先勾选「启用联机听歌」' : '请先开启联机听歌服务，或在设置里填写公网地址', true);
     return;
   }
   if (partyHost.getState().active) {
@@ -693,6 +823,17 @@ async function startPartyHost() {
   if (el.partyHostStart) el.partyHostStart.disabled = true; // 防连点重复建房
   // 必须在用户点击手势内先建/唤醒 AudioContext(后面查昵称可能 await 网络)
   try { await player.ensureCapture(); } catch { /* 抓流不可用会在下面建房时暴露 */ }
+  if (usingPublicParty(prefs)) {
+    toastFn('正在唤醒公共服务器…（休眠后首次约需 1 分钟）');
+    if (el.partyState) el.partyState.textContent = '正在唤醒公共服务器…（休眠后首次约需 1 分钟）';
+    const awake = await wakePublicPartyServer();
+    if (el.partyState) el.partyState.textContent = `公共服务器 · ${PARTY_PUBLIC_URL}`;
+    if (!awake) {
+      toastFn('公共服务器唤醒超时，请稍后重试', true);
+      updatePartyHostUi();
+      return;
+    }
+  }
   const name = await partyAccountName();
   try {
     const info = await partyHost.createRoom({ wsUrl: partyServiceWsUrl(), name });
@@ -776,36 +917,43 @@ export function initSettingsPane(container, { toast } = {}) {
       </div>
       <div class="settings-group">
         <div class="settings-group-title">联机听歌</div>
-        <div class="settings-hint">独立房间服务（默认关闭）：开启后本机在端口 ${PARTY_PORT} 启动；关闭即停止并释放端口。房间 8 人、队列 100 首、每人每秒 1 次队列操作，仅文字聊天；局域网模式会对同网段开放端口。创建房间会暂停并替换主应用的播放队列（默认无歌播放），退出房间恢复原单人队列；队列 / 点歌 / 歌单导入请在房间页操作。</div>
+        <div class="settings-hint">联机听歌默认使用 RE:KG 公共服务器（地址固定、免配置）；取消勾选「使用公共服务器」后可改成本机/局域网或自定义公网地址。房间 8 人、队列 100 首、每人每秒 1 次队列操作，仅文字聊天；创建房间会暂停并替换主应用的播放队列（默认无歌播放），退出房间恢复原单人队列；队列 / 点歌 / 歌单导入请在房间页操作。</div>
         <label class="settings-check" for="set-party-enabled">
           <input type="checkbox" id="set-party-enabled">
-          <span>启用联机听歌服务</span>
+          <span>启用联机听歌</span>
         </label>
-        <div class="settings-row">
-          <div class="settings-label">监听</div>
-          <div class="settings-value">
-            <select class="settings-input" id="set-party-mode" style="width:200px">
-              <option value="local">仅本机（127.0.0.1）</option>
-              <option value="lan">局域网（同网段可加入）</option>
-            </select>
-          </div>
-        </div>
-        <div class="settings-row">
-          <div class="settings-label">公网地址</div>
-          <div class="settings-value">
-            <input class="settings-input" id="set-party-public" placeholder="https://party.example.com（可选）" maxlength="300" style="width:280px">
-          </div>
-        </div>
-        <div class="settings-hint">可选：用 Cloudflare Tunnel / frp / 反代把本机 ${PARTY_PORT} 暴露成 HTTPS 后，把公网地址填这里；房主信令改走 wss://域名/ws，邀请链接与房间页也用它。留空 = 本机 / 局域网原地址。</div>
-        <label class="settings-check" for="set-party-tunnel-auto">
-          <input type="checkbox" id="set-party-tunnel-auto">
-          <span>开启联机服务时自动启动隧道（Cloudflare Quick Tunnel）</span>
+        <label class="settings-check" for="set-party-use-public">
+          <input type="checkbox" id="set-party-use-public">
+          <span>使用 RE:KG 公共服务器（默认，免配置）</span>
         </label>
-        <div class="settings-actions">
-          <button class="chip" id="set-party-tunnel-start">启动隧道</button>
-          <button class="chip" id="set-party-tunnel-stop" hidden>停止隧道</button>
+        <div class="settings-hint" id="set-party-public-mode-hint"></div>
+        <div id="set-party-local-controls">
+          <div class="settings-row">
+            <div class="settings-label">监听</div>
+            <div class="settings-value">
+              <select class="settings-input" id="set-party-mode" style="width:200px">
+                <option value="local">仅本机（127.0.0.1）</option>
+                <option value="lan">局域网（同网段可加入）</option>
+              </select>
+            </div>
+          </div>
+          <div class="settings-row">
+            <div class="settings-label">公网地址</div>
+            <div class="settings-value">
+              <input class="settings-input" id="set-party-public" placeholder="https://party.example.com（可选）" maxlength="300" style="width:280px">
+            </div>
+          </div>
+          <div class="settings-hint">可选：用 Cloudflare Tunnel / frp / 反代把本机 ${PARTY_PORT} 暴露成 HTTPS 后，把公网地址填这里；房主信令改走 wss://域名/ws，邀请链接与房间页也用它。留空 = 本机 / 局域网原地址。</div>
+          <label class="settings-check" for="set-party-tunnel-auto">
+            <input type="checkbox" id="set-party-tunnel-auto">
+            <span>开启联机服务时自动启动隧道（Cloudflare Quick Tunnel）</span>
+          </label>
+          <div class="settings-actions">
+            <button class="chip" id="set-party-tunnel-start">启动隧道</button>
+            <button class="chip" id="set-party-tunnel-stop" hidden>停止隧道</button>
+          </div>
+          <div class="settings-hint" id="set-party-tunnel-state">隧道：未启动（安装版已内置 cloudflared；开发 / 网页版需要本机安装，Windows 可 winget install --id Cloudflare.cloudflared）</div>
         </div>
-        <div class="settings-hint" id="set-party-tunnel-state">隧道：未启动（安装版已内置 cloudflared；开发 / 网页版需要本机安装，Windows 可 winget install --id Cloudflare.cloudflared）</div>
         <div class="settings-actions">
           <button class="chip" id="set-party-host-start">创建房间（开始推流）</button>
           <button class="chip" id="set-party-host-stop" hidden>结束房间</button>
@@ -861,6 +1009,9 @@ export function initSettingsPane(container, { toast } = {}) {
   el.queueLimit = container.querySelector('#set-queue-limit');
   el.queueLimitState = container.querySelector('#set-queue-limit-state');
   el.partyEnabled = container.querySelector('#set-party-enabled');
+  el.partyUsePublic = container.querySelector('#set-party-use-public');
+  el.partyPublicModeHint = container.querySelector('#set-party-public-mode-hint');
+  el.partyLocalControls = container.querySelector('#set-party-local-controls');
   el.partyMode = container.querySelector('#set-party-mode');
   el.partyOpen = container.querySelector('#set-party-open');
   el.partyState = container.querySelector('#set-party-state');
@@ -886,6 +1037,7 @@ export function initSettingsPane(container, { toast } = {}) {
   if (el.queueLimit) el.queueLimit.value = String(getQueueLimit());
   window.__APP_QUEUE_LIMIT = getQueueLimit(); // 测试标记
   el.partyEnabled?.addEventListener('change', onPartyToggle);
+  el.partyUsePublic?.addEventListener('change', onPartyUsePublicChange);
   el.partyMode?.addEventListener('change', onPartyModeChange);
   el.partyOpen?.addEventListener('click', openPartyPage);
   el.partyHostStart?.addEventListener('click', startPartyHost);

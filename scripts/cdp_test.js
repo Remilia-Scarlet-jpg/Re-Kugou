@@ -4178,17 +4178,22 @@ async function newTarget() {
           publicUrl:!!document.getElementById('set-party-public'),
           tunnelAuto:!!document.getElementById('set-party-tunnel-auto'),
           tunnelStart:!!document.getElementById('set-party-tunnel-start'),
-          tunnelState:!!document.getElementById('set-party-tunnel-state') };})()`);
-      check('S61 联机听歌:设置页有开关 / 监听模式 / 打开按钮', ui61?.cb && ui61?.mode && ui61?.open, JSON.stringify(ui61));
+          tunnelState:!!document.getElementById('set-party-tunnel-state'),
+          usePublic:!!document.getElementById('set-party-use-public'),
+          localControls:!!document.getElementById('set-party-local-controls') };})()`);
+      check('S61 联机听歌:设置页有开关 / 监听模式 / 打开按钮 / 公共服务器选项', ui61?.cb && ui61?.mode && ui61?.open && ui61?.usePublic && ui61?.localControls, JSON.stringify(ui61));
       check('S61 联机听歌:有建房 / 结束房间 / 复制邀请链接控件',
         ui61?.hostStart && ui61?.hostStop && ui61?.room && ui61?.copy, JSON.stringify(ui61));
       check('S61 联机听歌:有公网地址输入框(隧道 / 常驻 Server)', ui61?.publicUrl === true, JSON.stringify(ui61));
       check('S61 联机听歌:有自动隧道开关 / 启动按钮 / 状态行',
         ui61?.tunnelAuto && ui61?.tunnelStart && ui61?.tunnelState, JSON.stringify(ui61));
       const csp61 = await ev("document.querySelector('meta[http-equiv=\\\"Content-Security-Policy\\\"]')?.content || ''");
-      check('S61 联机听歌:CSP connect-src 放行 ws://127.0.0.1:3006', String(csp61).includes('ws://127.0.0.1:3006'));
+      check('S61 联机听歌:CSP connect-src 放行本地 WS 与公共服务器', String(csp61).includes('ws://127.0.0.1:3006') && String(csp61).includes('https://musicparty-p7z1.onrender.com'));
       const st0 = await ev("fetch('/api/party/status').then(r=>r.json())");
       check('S61 联机听歌:默认关闭且未监听', st0?.ok === true && st0.running === false, JSON.stringify(st0));
+      // 本段验证本机房间服务(默认现在是 RE:KG 公共服务器);先切到本机模式再启停
+      await ev("(()=>{const cb=document.getElementById('set-party-use-public'); if(cb && cb.checked){cb.checked=false; cb.dispatchEvent(new Event('change',{bubbles:true}));} return true;})()");
+      await poll("document.getElementById('set-party-local-controls') && !document.getElementById('set-party-local-controls').hidden", 4000);
       await ev("(()=>{const cb=document.getElementById('set-party-enabled'); cb.checked=true; cb.dispatchEvent(new Event('change',{bubbles:true})); return true;})()");
       const on61 = await poll("window.__APP_PARTY && window.__APP_PARTY.running === true", 6000);
       const stOn = await ev("fetch('/api/party/status').then(r=>r.json())");

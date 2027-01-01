@@ -112,6 +112,18 @@ party.example.com {
 房主端：REKG 设置里「公网地址」填 `https://party.example.com`，本地服务开关可以关掉，然后创建房间。
 房主的 REKG 主应用仍需在线（搜索、歌单解析、歌词由房主主应用代理；音频由房主抓流后推给听众）。
 
+## 形态 C：RE:KG 公共服务器（Render 免费，所有用户默认）
+
+所有用户默认连同一个公共 party 服务，不需要自己买域名、装隧道或开本机 3006：
+
+- 已部署地址：`https://musicparty-p7z1.onrender.com`（`web/js/config.js` 的 `PARTY_PUBLIC_URL`；改地址时同步改 `web/index.html` CSP 的 connect-src）。
+- Render 配置：仓库 `Remilia-Scarlet-jpg/Re-Kugou`、Branch `main`、Root Directory `party`、Build Command `npm install`、Start Command `npm start`、Instance Type Free、Health Check Path `/api/party/health`、Region Singapore。
+- 服务端：`party/package.json` start = `node server.js --host=0.0.0.0`；`party/server.js` 读取 Render 的 `PORT`；`party/service.js` 放行主应用 Origin（`http://localhost:3001` / `http://127.0.0.1:3001`）连公网 `/ws`，并在 `/api/party/health` 对白名单 Origin 返回 CORS 头（主应用轮询唤醒休眠实例用）。
+- 客户端：设置页「使用 RE:KG 公共服务器（默认，免配置）」默认勾选；公共模式下不启动本机 party 服务、也不需要 Quick Tunnel；创建房间前轮询 `/api/party/health` 最长 90 秒唤醒免费实例；邀请链接、房间页、应用内房间窗口都用公共地址。
+- 取消勾选后回到原有本机/局域网/自定义公网地址（ngrok、Cloudflare Named Tunnel、frp、VPS 反代等），原有配置保留。
+- 免费限制：15 分钟无 HTTP/WS 流量休眠、约 1 分钟唤醒；512MB / 0.1 CPU、每月 750 实例小时；房间在内存，Render 重启/重新部署即清空；只承载页面与信令，音频仍 P2P/TURN，不经 Render 中继。
+- 安全：公共服务器只靠 6 位房间码；任何拿到链接的人都能打开房间页；不要把它当音频中继或公开大规模服务使用。房主主应用仍需在线（搜索、歌单解析、歌词由房主主应用经 WS 代理）。
+
 ## ICE / TURN
 
 房间服务读取环境变量 `PARTY_ICE_SERVERS`（JSON 数组，与 WebRTC `RTCIceServer` 同形），并写入每个 `room.state.iceServers`：

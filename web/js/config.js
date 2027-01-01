@@ -12,6 +12,8 @@ export const CONFIG = Object.assign(
     QUEUE_STORAGE_KEY: 'vmp.queue.v1', // 队列持久化键
     MAX_QUEUE_ITEMS: 5000, // 队列上限默认值(2026-12 先生定调 5000;设置页可改,vmp.queuelimit.v1)
     QUEUE_MAX_AGE_MS: 7 * 24 * 3600 * 1000, // 持久化队列 7 天过期
+    // 联机听歌公共服务器(Render 免费 Web Service;房间页 + 信令,音频仍走 P2P/TURN)
+    PARTY_PUBLIC_URL: 'https://musicparty-p7z1.onrender.com',
   },
   window.__APP_CONFIG__ || {}
 );

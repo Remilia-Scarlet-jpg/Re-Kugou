@@ -58,14 +58,16 @@ const MIME = {
   '.woff2': 'font/woff2',
 };
 
-function sendJson(res, status, obj) {
-  res.writeHead(status, {
+function sendJson(res, status, obj, extraHeaders) {
+  const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'DENY',
     'Referrer-Policy': 'strict-origin-when-cross-origin',
-  });
+  };
+  if (extraHeaders) Object.assign(headers, extraHeaders);
+  res.writeHead(status, headers);
   res.end(JSON.stringify(obj));
 }
 
@@ -955,7 +957,15 @@ function createPartyService(options = {}) {
       return sendJson(res, 400, { ok: false, error: 'bad request' });
     }
     if (u.pathname === '/api/party/health' || u.pathname === '/health') {
-      return sendJson(res, 200, { ok: true, service: 'rekg-party', version: '0.1.0', rooms: rooms.size, members: memberCount() });
+      // 主应用页(localhost:3001)用它轮询唤醒休眠的公共 Render 实例
+      let extra = null;
+      if (req.headers.origin) {
+        try {
+          const o = new URL(req.headers.origin);
+          if (allowedOrigins.has(o.origin)) extra = { 'Access-Control-Allow-Origin': o.origin, Vary: 'Origin' };
+        } catch { /* 非法 Origin 不给 CORS 头 */ }
+      }
+      return sendJson(res, 200, { ok: true, service: 'rekg-party', version: '0.1.0', rooms: rooms.size, members: memberCount() }, extra);
     }
     if (u.pathname === '/api/party/ice') {
       return sendJson(res, 200, { ok: true, iceServers });
