@@ -738,6 +738,14 @@
     }
   }
 
+  /** 封面地址规范化:酷狗模板里的 {size} 必须换成具体尺寸,http 统一升 https */
+  function fixCoverUrl(raw) {
+    let s = String(raw || '').trim();
+    if (!s) return '';
+    s = s.replace(/\{size\}/gi, '480').replace(/^http:\/\//i, 'https://');
+    return /^https?:\/\//i.test(s) ? s : '';
+  }
+
   function renderStage() {
     const items = (room.queue && Array.isArray(room.queue.items)) ? room.queue.items : [];
     const curId = room.currentQueueId || null;
@@ -756,7 +764,7 @@
       else if (item && item.canonical) cover = item.canonical.cover || '';
       if (!title && pb && pb.title) { title = pb.title; artists = pb.artists || ''; }
     }
-    const bg = cover ? String(cover).replace(/^http:\/\//i, 'https://') : '';
+    const bg = fixCoverUrl(cover);
     if (title) {
       ui.stageEmpty.hidden = true;
       ui.nowPlaying.hidden = false;

@@ -13,6 +13,7 @@ import * as api from './api.js';
 import * as netease from './netease.js';
 import * as qq from './qq.js';
 import { searchAcrossPlatforms } from './multi-source.js';
+import { fixImgUrl } from './utils.js';
 import { parseLRC, parsePlainLyric } from './lyrics.js';
 import * as platformPlaylists from './platform-playlists.js';
 import { isTransOn, needsTranslation, translateLines } from './translate.js';
@@ -39,11 +40,14 @@ function hintKey(source, songId) {
 
 function toCanonical(song) {
   const source = ['kugou', 'netease', 'qq', 'local'].includes(song?.source) ? song.source : 'kugou';
+  // 酷狗搜索结果封面是 http://.../{size}/... 模板:必须先替换 {size} 再发给房间页,否则图片加载失败
+  const rawCover = song?.img || song?.cover || '';
+  const cover = rawCover ? fixImgUrl(String(rawCover), 480) : '';
   return {
     title: String(song?.name || song?.title || '').slice(0, 120),
     artists: String(song?.artists || '').slice(0, 120),
     duration: Math.max(0, Math.min(36000, Math.round(Number(song?.duration) || 0))),
-    cover: (song?.img && /^https?:\/\//i.test(song.img)) ? String(song.img).slice(0, 500) : '',
+    cover: (cover && /^https?:\/\//i.test(cover)) ? cover.slice(0, 500) : '',
     source,
     songId: songHintId(song) || null,
   };
@@ -398,17 +402,23 @@ export class PartyHost {
 
   /** 封面补全:解析出的歌可能只有 hash/id 没有封面,按平台补一次并回写队列 canonical.cover */
   async _fillCover(song) {
-    if (!song || song.img) return song?.img || '';
+    if (!song) return '';
+    // 已有封面也要规范化:{size} 模板不替换的话房间页图片加载必然失败
+    if (song.img) {
+      const fixed = fixImgUrl(String(song.img), 480);
+      if (fixed !== song.img) song.img = fixed;
+      return song.img;
+    }
     try {
       if (song.source === 'netease' && song.id != null) {
         const d = await netease.getNeteaseDetail(song.id);
-        if (d && d.img) { song.img = d.img; return d.img; }
+        if (d && d.img) { song.img = fixImgUrl(String(d.img), 480); return song.img; }
       } else if (song.source === 'qq') {
         const mid = song.albumMid || song.albummid || '';
-        if (mid) { song.img = qq.qqCover(mid); return song.img; }
+        if (mid) { song.img = fixImgUrl(qq.qqCover(mid), 480); return song.img; }
       } else if (song.hash) {
         const c = await api.getSongCover(song.hash, song.albumId || song.album_id || '');
-        if (c) { song.img = c; return c; }
+        if (c) { song.img = fixImgUrl(String(c), 480); return song.img; }
       }
     } catch { /* 补封面失败不阻塞播放 */ }
     return '';
@@ -482,7 +492,8 @@ export class PartyHost {
     const song = player.getCurrent();
     if (!song) return;
     this._lastMetaAt = now;
-    let cover = song.img || song.cover || '';
+    let cover = String(song.img || song.cover || '');
+    if (cover) cover = fixImgUrl(cover, 480); // 替换酷狗 {size} 模板占位
     if (cover && !/^https?:\/\//i.test(cover)) cover = '';
     // 播放页封面:本机当前曲没有封面时异步补一次,补到后立刻重推 playback.update
     if (!cover && !this._coverTried.has(song)) {
