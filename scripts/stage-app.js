@@ -44,6 +44,7 @@ fs.mkdirSync(DST_API, { recursive: true });
 for (const name of ['app.js', 'server.js', 'main.js', 'index.js', 'package.json']) {
   copyFile(path.join(API_DIR, name), path.join(DST_API, name));
 }
+copyFile(path.join(API_DIR, 'LICENSE'), path.join(DST_API, 'LICENSE'));
 for (const name of ['module', 'util', 'public']) {
   copyDir(path.join(API_DIR, name), path.join(DST_API, name));
 }
@@ -86,6 +87,7 @@ fs.mkdirSync(DST_NCM, { recursive: true });
 for (const name of ['app.js', 'server.js', 'main.js', 'index.js', 'generateConfig.js', 'package.json']) {
   copyFile(path.join(NCM_DIR, name), path.join(DST_NCM, name));
 }
+copyFile(path.join(NCM_DIR, 'LICENSE'), path.join(DST_NCM, 'LICENSE'));
 for (const name of ['module', 'util', 'plugins', 'public', 'data']) {
   copyDir(path.join(NCM_DIR, name), path.join(DST_NCM, name));
 }
@@ -118,6 +120,8 @@ fs.mkdirSync(DST_QQ, { recursive: true });
 for (const name of ['app.js', 'package.json']) {
   copyFile(path.join(QQ_DIR, name), path.join(DST_QQ, name));
 }
+// GPL-3.0 合规(2027-01-02):许可证全文必须随分发的 QQMusicApi 一起提供
+copyFile(path.join(QQ_DIR, 'LICENSE'), path.join(DST_QQ, 'LICENSE'));
 // bin/www 是真正的入口(自己 createServer + 读 PORT),必须保留可执行结构
 copyDir(path.join(QQ_DIR, 'bin'), path.join(DST_QQ, 'bin'));
 for (const name of ['routes', 'util', 'views', 'public', 'data']) {

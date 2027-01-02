@@ -17,6 +17,7 @@
 5. **不要改 2D 回退引擎 visualizer.js 的配色** — 曾按 dataviz 校验器校准于其画布底色
 6. **全站唯一允许的 border 是 .spinner 加载环** — Mac Dock 无边框 + 高透光玻璃是用户两次强调的硬需求
 7. Electron 壳已交付(2026-08-13,NSIS 安装包):config.js `window.__APP_CONFIG__` 注入点已启用,细节见下方「Electron 壳」小节
+8. **开源项目引用必须登记 `docs/OPEN-SOURCE-REPOS.txt`** — 任何新增的参考/移植/内嵌/内置开源项目(含 npm 直接依赖与构建期依赖)都要同步写入该文档:仓库、版本、许可证、用途、位置与本地改动;升级或移除同样同步(2027-01-02 先生定调)
 
 ## 安全加固不变量(2026-08 审计修复,20 项,勿回退)
 
@@ -101,9 +102,10 @@
 
 ## 第三数据源:QQ 音乐(2026-12 接入)
 
+- **GPL-3.0 合规(2027-01-02)**:GPLv3 全文 `licenses/QQMusicApi-GPL-3.0.txt` 随安装包(resources/licenses/);对应源码发布版 `third_party/qq-api-1.1.2-rekg/`(git 跟踪,`scripts/sync-qq-api-source.js` 在 `npm run dist` 前自动从 tools/qq-api 同步,并随安装包放 resources/licenses/qq-api-source/);根 `server.js` 不再 require `tools/qq-api/util/sign.js`,改走 qq-api 的 `POST /internal/sign`(`tools/qq-api/routes/internal.js`,仅回环可调);改动 qq-api 后必须重新打包以同步源码。详见 `docs/OPEN-SOURCE-REPOS.txt` 第四节。
 - **服务**:`tools/qq-api`([jsososo/QQMusicApi](https://github.com/jsososo/QQMusicApi) v1.1.2,2022-07 停更,无 lockfile 只有 yarn.lock);`npm install --omit=dev` 得 140 包 / 17.5MB;独立端口 **3004**,入口是 **`bin/www`**(不是 app.js —— 它自己 createServer 并读 `PORT`/`QQ` 环境变量)。已就地加 `HOST` 支持(`server.listen(port, host)`,默认 `127.0.0.1`),上游原本绑 0.0.0.0。打包:`stage-app.js` 直连复制 node_modules(无 lockfile 无法按图遍历,17.6MB),Electron 四服务 fork(3000/3001/3002/3004),QQ 未就绪只警告不 fatal
 - **代理**:根 `server.js` 的 `/api/qq/<route>` 白名单(`search|song|song/url|songlist|lyric|songlist/add|user/songlist|user/collect/songlist|user/detail|user/cookie|user/refresh`,2027-01-01 为房间导入账号歌单新增只读 `user/collect/songlist`)+ `/api/qq-status`;cookie 由服务端持有(`%APPDATA%\REKG\qq-cookie.json`),每次请求同时发 `Cookie` 头并带 `ownCookie=1`(让上游用本次 cookie 而不是它自己的全局文件),返回前不剥(上游本就不回 cookie)
-- **扫码登录(自建,QQMusicApi 没有登录接口)**:`POST /api/qq-login/qr|check|logout`。链路 `ptqrshow`(拿 PNG + `qrsig`)→ `ptqrlogin` 轮询(`66` 未扫 / `67` 已扫待确认 / `65` 失效 / `0` 成功)→ 成功时从跳转 URL 取 `code` → `graph.qq.com/oauth2.0/token` 换 `access_token` → QQ 音乐 `QQConnectLogin.LoginServer/QQLogin` 换 `musickey` → 拼 `uin/qqmusic_key/qm_keyst` 落盘。⚠️ **`musics.fcg` 的 sign 是混淆过的商业签名,别重写** —— `server.js` 的 `qqUpstreamSign()` 直接 `require('tools/qq-api/util/sign.js')`(它导出 `__getSecuritySign`);qq-api 没装依赖时返回空串走失败分支
+- **扫码登录(自建,QQMusicApi 没有登录接口)**:`POST /api/qq-login/qr|check|logout`。链路 `ptqrshow`(拿 PNG + `qrsig`)→ `ptqrlogin` 轮询(`66` 未扫 / `67` 已扫待确认 / `65` 失效 / `0` 成功)→ 成功时从跳转 URL 取 `code` → `graph.qq.com/oauth2.0/token` 换 `access_token` → QQ 音乐 `QQConnectLogin.LoginServer/QQLogin` 换 `musickey` → 拼 `uin/qqmusic_key/qm_keyst` 落盘。⚠️ **`musics.fcg` 的 sign 是混淆过的商业签名,别重写** —— `server.js` 的 `qqUpstreamSign()` 经 HTTP 调 qq-api 的 `POST /internal/sign`(该端点再调 util/sign.js 的 `__getSecuritySign`);qq-api 不可用时返回空串走失败分支
 - **实测口径(2026-12-06,十轮探针)**:搜索 `client_search_cp`、歌词 `fcg_query_lyric_new`、歌曲详情 `music.pf_song_detail_svr`、歌单 `fcg_ucc_getcdinfo_byids_cp` 全部可用;封面 `y.gtimg.cn/music/photo_new/T002R{size}x{size}M000{albummid}.jpg` 200
 - **播放权限(与网易云的实质差异)**:`pay.payplay=0` 免费曲**匿名就能拿到直链**(实测夜的钢琴曲5 可取且 HEAD 200);`payplay=1` 一律返回 `result=104003` / **purl 为空,连试听片段都没有**(网易云匿名给 45s `freeTrialInfo`,QQ 什么都不给)→ `resolveQqUrl` 用 payplay 预判 `needsVip`,**不要等取链失败才提示**。⚠️ **拼接 filename 必须用 `strMediaMid`**(付费曲 `media_mid ≠ songmid`,用 songmid 拼必 404)
 - **歌单**:`/songlist` **一次就回全量**(451 首歌单 274ms 全取到),不做翻页 —— 该路由本身也不透传 `song_begin/song_num`(传了无效)。前端键前缀 **`qq:<dissid>`**,卡片带 `.src-tag.src-qq`(香槟金),`renderQqPlaylist()` 每次现拉;曲目用统一键 `q:<songmid>`

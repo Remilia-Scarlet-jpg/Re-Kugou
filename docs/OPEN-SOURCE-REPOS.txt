@@ -1,0 +1,292 @@
+RE:KG 开源仓库引用说明
+========================================================================
+项目：RE:KG（可视化音乐播放器）
+工作目录：D:\LittleProject\VisiableMusicPlayer
+项目版本：1.2.9（根 package.json）
+文档日期：2027-01-02（同日完成 GPL-3.0 合规整改）
+文档性质：第三方开源仓库引用清单（纯文本）
+
+声明：本项目自有代码与内容仅供学习交流，尊重版权、勿商用；该项提醒
+仅针对本项目作者自有部分，不构成对下列第三方开源组件许可的额外限制。
+本清单所列开源项目的版权与许可归各自作者所有；本项目依据各自许可证
+使用，以下条目如实标注版本、许可证、用途、位置与本地改动。
+
+范围说明：
+- 只列本项目源码或配置中“直接引用或内嵌”的开源项目，包括：源码
+  内嵌的子服务、vendored 前端库、内置二进制、根/子包的直接依赖
+  与构建期直接依赖、以及部分代码移植所参考的开源项目。
+- 不列 npm 间接依赖树（Axios、Express、crypto-js、pako、qrcode 等）。
+- 不列外部服务（酷狗/网易云/QQ 官方接口、STUN 服务器等）。
+- 不列开发机上与当前项目功能无关的 Android SDK 工具目录。
+
+========================================================================
+一、清单总览
+========================================================================
+编号  名称                                    版本        许可证      引用方式              位置
+----  --------------------------------------  ----------  ----------  --------------------  ------------------------------------------
+ 1    KuGouMusicApi（酷狗音乐 NodeJS API）     1.6.0       MIT         源码内嵌              api/
+ 2    NeteaseCloudMusicApiBackup               4.25.0      MIT         源码内嵌              tools/netease-api/
+ 3    QQMusicApi                               1.1.2       GPL-3.0     源码内嵌              tools/qq-api/
+ 4    three.js                                 r158        MIT         文件内嵌（UMD）       web/js/vendor/three.min.js
+ 5    WebWallGL                                3.0.3*      MIT         文件内嵌（UMD）       web/js/vendor/webwallgl.global.min.js
+ 6    cloudflared                              2026.12.2   Apache-2.0  二进制内置            tools/cloudflared/cloudflared.exe
+ 7    Electron                                 43.4.0      MIT         开发依赖 + 运行时      electron/（由 Electron 运行时承载）
+ 8    electron-builder                         26.15.3     MIT         开发/构建依赖（不随包）根 package.json
+ 9    dsh-plugin-wallpaper-engine              1.5.4       MIT         参考/部分代码移植（未打包） electron/we-web.js
+
+* 第 5 项版本来源与待确认点见对应条目及第五节。
+
+========================================================================
+二、逐项说明
+========================================================================
+
+[1] KuGouMusicApi（酷狗音乐 NodeJS API）
+------------------------------------------------------------------------
+仓库：https://github.com/MakcRe/KuGouMusicApi
+本地版本：1.6.0（api/package.json，包名 kugoumusicapi；本地未记录上游 commit）
+许可证：MIT（api/LICENSE，Copyright (c) 2023 MakcRe）
+用途：酷狗音乐接口服务，默认端口 3000；以概念版模式运行
+      （node app.js --platform=lite），提供搜索、推荐、专辑/歌单、
+      歌词、播放地址（/song/url）、登录、用户与收藏等接口。
+引用方式与位置：整套源码置于 api/；根 server.js 的 /api/* 代理
+      访问它；安装包经 scripts/stage-app.js 裁剪入 build/staging/api，
+      作为子进程随安装版内置。前端不直接调用上游官网。
+本地改动（摘要，详见 api/CLAUDE.md 与根 CLAUDE.md）：
+      - 按前端实际使用注册模块白名单（其余路由一律 404）；
+      - 默认监听 127.0.0.1；CORS 白名单；缓存排除登录/用户/歌曲/
+        鉴权/歌单路径且非 GET 不缓存；
+      - 身份 Cookie 加 HttpOnly/Max-Age/SameSite；错误响应脱敏；
+      - 凭据外置环境变量；随机数改用 crypto.randomBytes；
+      - 删除 Dockerfile、vercel.json、.github/workflows/build.yml；
+        package.json 移除 pkg 依赖及 scripts/config。
+备注：api/README 的作者徽章与 LICENSE 链接均指向 MakcRe 的
+      KuGouMusicApi；api/package.json 的 author 字段为 Lines
+      （api/CLAUDE.md 记为“基于 MakcRe 的项目”）。
+
+[2] NeteaseCloudMusicApiBackup
+------------------------------------------------------------------------
+仓库：https://github.com/nooblong/NeteaseCloudMusicApiBackup
+本地版本：4.25.0（tools/netease-api/package.json，包名
+      NeteaseCloudMusicApi）；本地 git HEAD ed28a57（2025-01-12）
+许可证：MIT（tools/netease-api/LICENSE，Copyright (c) 2013-2022
+      Binaryify）
+用途：网易云音乐接口服务，独立端口 3002（app.js）；提供搜索、
+      登录（扫码）、歌词、播放地址、歌单与用户相关接口。
+引用方式与位置：源码置于 tools/netease-api/；根 server.js 以
+      /api/netease/<route> 白名单转发（Cookie 由服务端持有并经
+      POST body 传给上游，返回前剥离）；/api/netease-share 解析短链；
+      安装版由 stage-app.js 复制进 build/staging/netease-api 并作为
+      子进程内置。
+本地改动：本地副本有未提交修改，git status 显示
+      module/playlist_track_add.js（以及 package-lock.json、yarn.lock）；
+      其余以本地副本为准（重装依赖会覆盖）。
+备注：上游原项目为 Binaryify/NeteaseCloudMusicApi（MIT）；本项目使用
+      的是 nooblong 的备份仓库分支。
+
+[3] QQMusicApi
+------------------------------------------------------------------------
+仓库：https://github.com/jsososo/QQMusicApi
+本地版本：1.1.2（tools/qq-api/package.json，包名 qq-music-api）；
+      本地 git HEAD 13b08af（2022-07-09）
+许可证：GPL-3.0（tools/qq-api/LICENSE，GNU General Public License
+      Version 3；package.json 本身未写 license 字段）
+用途：QQ 音乐接口服务，独立端口 3004，入口 bin/www；提供搜索、
+      歌曲详情、歌单、歌词、播放地址、用户歌单等。
+引用方式与位置：源码置于 tools/qq-api/；根 server.js 以
+      /api/qq/<route> 白名单转发；qqUpstreamSign() 经 HTTP 调
+      POST http://127.0.0.1:3004/internal/sign（routes/internal.js）。
+      安装版随包内置；对应源码见下方「合规整改」。
+本地改动（tools/ 在 .gitignore 内，重装依赖会被覆盖，需重做；
+      详见根 CLAUDE.md）：
+      - bin/www 增加 HOST 支持（默认 127.0.0.1，上游默认 0.0.0.0）；
+      - util/request.js 的 catch 改为抛出带标记的上游错误；
+      - app.js 路由包装器 safe() 统一捕获，未发响应回 {result:500}；
+      - bin/www 增加 unhandledRejection/uncaughtException 兜底监听；
+      - routes/internal.js 新增 POST /internal/sign 内部端点（仅回环
+        地址可调用），供主服务取 musics.fcg 签名（2027-01-02）。
+合规整改（2027-01-02）：
+      - 许可证全文：licenses/QQMusicApi-GPL-3.0.txt，随安装包
+        （resources/licenses/）与仓库发布；staging/qq-api 也带上 LICENSE；
+      - 对应源码：仓库 third_party/qq-api-1.1.2-rekg/（git 跟踪，含
+        LICENSE、全部源文件与 SOURCE-NOTICE.txt），并随安装包放在
+        resources/licenses/qq-api-source/；
+      - 对应关系：scripts/sync-qq-api-source.js 在每次 npm run dist
+        前从 tools/qq-api/ 同步源码快照（排除 node_modules/.git/数据）；
+      - 主程序隔离：server.js 不再 require('tools/qq-api/util/sign.js')，
+        改为跨 HTTP 调用 /internal/sign（本组件仍是独立子进程，按
+        聚合方式分发；不对此组件附加额外许可限制）。
+
+[4] three.js
+------------------------------------------------------------------------
+仓库：https://github.com/mrdoob/three.js
+本地版本：r158（UMD，web/js/vendor/three.min.js，651,651 字节；
+      版本依据 README.md 与根 CLAUDE.md 记录）
+许可证：MIT
+用途：3D 音乐可视化（粒子星场、音乐球体、双倾斜光环、相机视差），
+      由 web/js/visualizer3d.js 使用。
+引用方式与位置：web/js/vendor/three.min.js，web/index.html 以
+      <script> 标签加载。本地未修改。
+备注：锁定 r158（最后带 UMD 构建的版本），不升级 r160+。
+
+[5] WebWallGL
+------------------------------------------------------------------------
+仓库：https://github.com/oneincase/webwallgl
+版本：接入报告记为 3.0.3（REKG-场景壁纸接入任务报告.md）；vendor
+      文件内未标注版本号；本机 DSH profile 另装有 webwallgl 3.2.0
+      （构建产物与 vendor 文件 hash 不同）。vendor 对应版本待确认。
+许可证：MIT（npm 包 webwallgl 的 LICENSE，Copyright (c) 2026
+      oneincase）
+用途：Wallpaper Engine 场景（.pkg）与网页类型壁纸的渲染引擎，挂
+      window.WebWallGL；在独立文档 web/scene-wallpaper.html 的
+      iframe 中加载，独占 WebGL 上下文。
+引用方式与位置：web/js/vendor/webwallgl.global.min.js（1,119,838
+      字节，自包含 UMD）；web/scene-wallpaper.html 加载，web/js/
+      scene-wallpaper.js 调用 createScene/httpSource；electron/we-web.js
+      从其 UMD 模板字面量提取网页壁纸 shim。本地未修改 vendor 文件。
+内联依赖说明：按任务报告，该 UMD 已内联 mediabunny（本项目未直接
+      引用其 API）；本机 webwallgl 3.2.0 依赖 mediabunny 1.66.2
+      （MPL-2.0）。vendor 内联的 mediabunny 具体版本无法从文件确认。
+
+[6] cloudflared
+------------------------------------------------------------------------
+仓库：https://github.com/cloudflare/cloudflared
+本地版本：2026.12.2（tools/cloudflared/cloudflared.exe --version：
+      cloudflared version 2026.12.2, built 2026-12-17T05:15 UTC）
+许可证：Apache-2.0（tools/cloudflared/NOTICE.txt 亦声明）
+用途：联机听歌的自动 Quick Tunnel（公网访问本地房间服务
+      http://127.0.0.1:3006）；根 server.js 以子进程方式启动
+      cloudflared，解析 trycloudflare.com 地址；也可改用设置的
+      手动公网地址。
+引用方式与位置：tools/cloudflared/cloudflared.exe（56,006,800 字节，
+      原样内置，未修改）；package.json 的 extraResources 把
+      tools/cloudflared 打进安装包 resources/cloudflared；
+      scripts/prepare-cloudflared.js 负责查找/复制并生成 NOTICE.txt。
+备注：Apache-2.0；对外分发需保留许可证与 NOTICE，并标明是否修改
+      （本项目未修改二进制）。
+
+[7] Electron
+------------------------------------------------------------------------
+仓库：https://github.com/electron/electron
+本地版本：43.4.0（根 package.json devDependencies）
+许可证：MIT
+用途：桌面壳运行时：无边框主窗口、utilityProcess 启动内置子服务、
+      预加载桥（preload / party-preload）、窗口控制、全局热键、
+      桌词小窗、房间独立窗口、检查更新安装等。
+引用方式与位置：electron/main.js、electron/preload.js、
+      electron/party-preload.js、web/js/electron-shell.js；由
+      electron-builder 打包进安装包（win-unpacked / asar）。
+备注：根 package.json 的 dependencies 为空，Electron 在
+      devDependencies 中是 electron-builder 的常规做法，但会随
+      安装包成为运行时。Electron 包内含 Chromium 与 Node，各自带有
+      一整套第三方许可文本；分发时应保留 Electron 自带的 LICENSE 与
+      第三方许可声明。本清单不展开其内部组件。
+
+[8] electron-builder
+------------------------------------------------------------------------
+仓库：https://github.com/electron-userland/electron-builder
+本地版本：26.15.3（根 package.json devDependencies）
+许可证：MIT
+用途：构建 Windows NSIS 安装包（npm run dist）。
+引用方式与位置：仅构建期使用，不进入应用运行时。
+备注：仅开发/构建依赖，不随安装包分发。
+
+[9] dsh-plugin-wallpaper-engine（参考与部分代码移植，未打包）
+------------------------------------------------------------------------
+仓库：https://github.com/elysia395/dsh-wallpaper-engine
+版本：1.5.4（本机 DSH profile 安装版本）
+许可证：MIT
+用途：网页类型壁纸宿主能力的参考实现；本项目按零依赖 CommonJS
+      重写并只保留网页壁纸所需部分：WE web shim 提取/属性 seed
+      （参考 lib/we-props.js、lib/shim-seed.js）、元素级夺焦围栏
+      （参考 lib/we-focus-guard.js）、Web Storage 桥
+      （参考 lib/web-storage-shim.js、lib/web-storage-store.js）。
+引用方式与位置：electron/we-web.js 文件头注释（第 2-6 行）声明上述
+      参考来源（MIT）；项目未包含该插件本体，不随安装包分发。
+备注：如对外分发含移植代码的版本，宜在第三方许可清单中保留该
+      插件的 MIT 版权与许可声明。
+
+========================================================================
+三、许可证汇总
+========================================================================
+许可证      项目
+----------  ----------------------------------------------------------
+MIT         KuGouMusicApi、NeteaseCloudMusicApiBackup、three.js、
+            WebWallGL、Electron、electron-builder、
+            dsh-plugin-wallpaper-engine
+GPL-3.0     QQMusicApi
+Apache-2.0  cloudflared
+MPL-2.0     mediabunny（随 WebWallGL UMD 内联，本项目未直接引用；
+            内联版本待确认）
+
+本项目自身：MIT License（根 LICENSE，Copyright (c) 2026
+Remilia-Scarlet-jpg）。
+
+========================================================================
+四、许可证合规要点（建议，非法律意见）
+========================================================================
+1. QQMusicApi 为 GPL-3.0：若对外分发包含 tools/qq-api 的安装包或
+   源码包，需按 GPLv3 履行义务（2027-01-02 已整改）：
+   - 许可证：licenses/QQMusicApi-GPL-3.0.txt，随安装包与仓库发布；
+   - 对应源码：third_party/qq-api-1.1.2-rekg/（git 跟踪）并随安装包
+     放在 resources/licenses/qq-api-source/（含 LICENSE 与
+     SOURCE-NOTICE.txt，列明修改与重新构建方式）；
+   - 修改说明保留在各修改文件注释与 SOURCE-NOTICE.txt；
+   - 主程序隔离：server.js 不再 require util/sign.js，改走 HTTP 调用
+     qq-api 的 /internal/sign（仅回环地址可调用）；
+   - 之后再改 qq-api：必须重新同步源码并重新打包，保证安装包与
+     对应源码一致。
+2. cloudflared 为 Apache-2.0：保留 NOTICE 与许可证全文
+   （licenses/cloudflared-NOTICE.txt、licenses/Apache-2.0.txt，随安装包
+   resources/licenses/ 发布）；二进制未修改。
+3. MIT 组件（KuGouMusicApi、NeteaseCloudMusicApiBackup、three.js、
+   WebWallGL、Electron、electron-builder、dsh-plugin-wallpaper-engine）：
+   许可文本已汇总到 licenses/（随安装包发布）：KuGouMusicApi-MIT.txt、
+   NeteaseCloudMusicApi-MIT.txt、three.js-MIT.txt、webwallgl-MIT.txt、
+   Electron-MIT.txt、electron-builder-MIT.txt；dsh-plugin-wallpaper-engine
+   未打包，仅代码参考/移植并在 THIRD-PARTY-NOTICES.txt 注明。
+4. 安装版内置 Electron：licenses/Electron-MIT.txt 已随包；Electron
+   发行包内 Chromium/Node 等组件的许可声明仍建议一并保留在安装包
+   （如 LICENSES.chromium.html），该项不属本次 GPL 整改范围。
+5. 本清单之外的 npm 依赖（各子服务 package.json 的 dependencies）
+   同样受各自许可证约束；可在各子目录用 npm ls 生成完整依赖列表。
+
+========================================================================
+五、口径与待确认
+========================================================================
+1. 本清单依据：
+   - 根 package.json（devDependencies、build 配置）
+   - api/package.json、api/LICENSE、api/README.md
+   - tools/netease-api/{package.json,LICENSE}、git remote/HEAD
+   - tools/qq-api/{package.json,LICENSE}、git remote/HEAD
+   - tools/cloudflared/cloudflared.exe --version、NOTICE.txt
+   - web/js/vendor/ 两个文件与 README.md、CLAUDE.md 相关记录
+   - electron/we-web.js 头部注释、REKG-场景壁纸接入任务报告.md
+   - licenses/（许可文本）与 THIRD-PARTY-NOTICES.txt
+   - third_party/qq-api-1.1.2-rekg/ 与 SOURCE-NOTICE.txt、
+     scripts/sync-qq-api-source.js、tools/qq-api/routes/internal.js
+   - 根 package.json 的 extraResources（licenses 与 qq-api-source 入包）
+2. party/ 为自研零依赖服务（package.json 无第三方依赖），不涉及清单项。
+3. 待确认项：
+   - KuGouMusicApi 本地副本对应的上游 commit；
+   - WebWallGL vendor 文件对应版本（接入报告 3.0.3，本机另有 3.2.0）；
+   - WebWallGL UMD 内联 mediabunny 的具体版本与许可文本留存方式。
+4. 更新维护：新增参考/移植/内嵌/内置的开源项目（含直接依赖与构建期
+   依赖），或升级、移除任一项目、更换许可证时，同步更新本文件的
+   总览表（第一节）、逐项说明（第二节）、许可证汇总（第三节）与
+   版本依据（第五节）；新增 npm 直接依赖按同一口径评估是否列入。
+   该约定同时写入根 CLAUDE.md「硬性约束」第 8 条（2027-01-02）。
+
+========================================================================
+六、仓库地址速查
+========================================================================
+KuGouMusicApi ............ https://github.com/MakcRe/KuGouMusicApi
+NeteaseCloudMusicApiBackup  https://github.com/nooblong/NeteaseCloudMusicApiBackup
+QQMusicApi ............... https://github.com/jsososo/QQMusicApi
+three.js ................. https://github.com/mrdoob/three.js
+WebWallGL ................ https://github.com/oneincase/webwallgl
+cloudflared .............. https://github.com/cloudflare/cloudflared
+Electron ................. https://github.com/electron/electron
+electron-builder ......... https://github.com/electron-userland/electron-builder
+dsh-plugin-wallpaper-engine  https://github.com/elysia395/dsh-wallpaper-engine
+Binaryify/NeteaseCloudMusicApi（上游原项目，MIT）
+.......................... https://github.com/Binaryify/NeteaseCloudMusicApi

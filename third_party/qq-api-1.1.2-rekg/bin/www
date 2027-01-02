@@ -1,0 +1,111 @@
+#!/usr/bin/env node
+
+/**
+ * Module dependencies.
+ */
+
+var app = require('../app');
+var debug = require('debug')('qqmusicapi:server');
+var http = require('http');
+var config = require('./config');
+
+/**
+ * Get port from environment and store in Express.
+ */
+
+var port = normalizePort(process.env.PORT || config.port);
+global.QQ = process.env.QQ || config.qq;
+global.PORT = port;
+global.useDataStatistics = config.useDataStatistics;
+app.set('port', port);
+
+/**
+ * Create HTTP server.
+ */
+
+var server = http.createServer(app);
+
+/**
+ * 兜底(REKG 接入,2026-12-07):第三方库 2022 年停更,个别路由仍可能漏接 rejection。
+ * 一个上游超时不该让整个 :3004 服务退出(那会把 QQ 音乐整条链路变成 502),
+ * 记日志后继续服务;真正需要退出的是端口/权限这类启动期错误,走下面 onError。
+ */
+process.on('unhandledRejection', (reason) => {
+  console.error('[qq-api] unhandledRejection (已忽略,进程继续):', reason && (reason.stack || reason.message) || reason);
+});
+process.on('uncaughtException', (err) => {
+  console.error('[qq-api] uncaughtException (已忽略,进程继续):', err && (err.stack || err.message) || err);
+});
+
+/**
+ * Listen on provided port, on all network interfaces.
+ * 安全加固(REKG 接入,2026-12):默认只绑回环,与 api/server 一致;
+ * 本服务只需被本机 3001 访问,绑 0.0.0.0 会把它暴露到局域网。
+ * 需要对外时用 HOST 环境变量显式放开。
+ */
+var host = process.env.HOST || '127.0.0.1';
+server.listen(port, host);
+server.on('error', onError);
+server.on('listening', onListening);
+
+/**
+ * Normalize a port into a number, string, or false.
+ */
+
+function normalizePort(val) {
+  var port = parseInt(val, 10);
+
+  if (isNaN(port)) {
+    // named pipe
+    return val;
+  }
+
+  if (port >= 0) {
+    // port number
+    return port;
+  }
+
+  return false;
+}
+
+/**
+ * Event listener for HTTP server "error" event.
+ */
+
+function onError(error) {
+  if (error.syscall !== 'listen') {
+    throw error;
+  }
+
+  var bind = typeof port === 'string'
+    ? 'Pipe ' + port
+    : 'Port ' + port;
+
+  // handle specific listen errors with friendly messages
+  switch (error.code) {
+    case 'EACCES':
+      console.error(bind + ' requires elevated privileges');
+      process.exit(1);
+      break;
+    case 'EADDRINUSE':
+      console.error(bind + ' is already in use');
+      process.exit(1);
+      break;
+    default:
+      throw error;
+  }
+}
+
+/**
+ * Event listener for HTTP server "listening" event.
+ */
+
+function onListening() {
+  var addr = server.address();
+  var bind = typeof addr === 'string'
+    ? 'pipe ' + addr
+    : 'port ' + addr.port;
+  debug('Listening on ' + bind);
+  console.log(`Listening on \n http://localhost:${addr.port} \n http://127.0.0.1:${addr.port}`);
+  console.log(`配置QQ号/wxuin 为：${global.QQ}`);
+}

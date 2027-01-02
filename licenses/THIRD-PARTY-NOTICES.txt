@@ -1,0 +1,83 @@
+RE:KG 第三方开源组件许可清单
+========================================================================
+项目版本：1.2.9
+日期：2027-01-02
+说明：本目录随 REKG 安装版发布（安装后位于 resources/licenses/）。
+      官方仓库：https://github.com/Remilia-Scarlet-jpg/Re-Kugou
+      完整引用清单见仓库 docs/OPEN-SOURCE-REPOS.txt。
+
+本项目自有代码与内容以 MIT License 授权（根 LICENSE）。
+「仅供学习交流、勿商用」是项目作者对自有部分的用途提醒，不构成对下列
+第三方组件许可证的额外限制；第三方组件按各自许可证授权。
+
+------------------------------------------------------------------------
+GPL-3.0（强著佐权）
+------------------------------------------------------------------------
+QQMusicApi 1.1.2
+  仓库：https://github.com/jsososo/QQMusicApi
+  许可证：GNU General Public License v3.0
+  许可文本：QQMusicApi-GPL-3.0.txt
+  修改：REKG 修改过（HOST 绑定、路由异常兜底、util/request.js、新增
+        routes/internal.js 内部签名端点）。
+  对应源码：随安装包位于 resources/licenses/qq-api-source/
+            （仓库内 third_party/qq-api-1.1.2-rekg/），
+            其中 SOURCE-NOTICE.txt 列出修改点与重新构建方法。
+  用途：本地 QQ 音乐接口服务（:3004，入口 bin/www），随安装版内置。
+  主服务不再同进程加载其签名代码，改经 HTTP 调用其 /internal/sign。
+
+------------------------------------------------------------------------
+Apache-2.0
+------------------------------------------------------------------------
+cloudflared 2026.12.2
+  仓库：https://github.com/cloudflare/cloudflared
+  许可证：Apache License 2.0
+  许可文本：Apache-2.0.txt；NOTICE 文本：cloudflared-NOTICE.txt
+  用途：联机听歌自动 Quick Tunnel；二进制原样内置（resources/cloudflared/），未修改。
+
+------------------------------------------------------------------------
+MIT
+------------------------------------------------------------------------
+KuGouMusicApi（本地 1.6.0）
+  仓库：https://github.com/MakcRe/KuGouMusicApi
+  许可文本：KuGouMusicApi-MIT.txt
+  修改：已按 REKG 需要裁剪与加固（详见仓库 api/CLAUDE.md）。
+  用途：本地酷狗音乐接口服务（:3000）。
+
+NeteaseCloudMusicApiBackup（本地 4.25.0）
+  仓库：https://github.com/nooblong/NeteaseCloudMusicApiBackup
+  许可文本：NeteaseCloudMusicApi-MIT.txt
+  用途：本地网易云音乐接口服务（:3002）。
+
+three.js r158
+  仓库：https://github.com/mrdoob/three.js
+  许可文本：three.js-MIT.txt
+  用途：3D 音乐可视化（web/js/vendor/three.min.js，UMD，未修改）。
+
+WebWallGL（接入报告记录 3.0.3；vendor 文件内未标版本）
+  仓库：https://github.com/oneincase/webwallgl
+  许可文本：webwallgl-MIT.txt
+  用途：Wallpaper Engine 场景/网页壁纸渲染（web/js/vendor/webwallgl.global.min.js）。
+  说明：据接入报告该 UMD 内联了 mediabunny（MPL-2.0），本项目未直接调用。
+
+Electron 43.4.0
+  仓库：https://github.com/electron/electron
+  许可文本：Electron-MIT.txt
+  用途：桌面壳运行时。随 Electron 分发的 Chromium / Node 等组件另有其
+        许可文本，应在安装包中保留 Electron 发行包自带的许可声明。
+  随包说明：Electron 发行版自带的 LICENSE 文件位于其运行时目录。
+
+electron-builder 26.15.3
+  仓库：https://github.com/electron-userland/electron-builder
+  许可文本：electron-builder-MIT.txt
+  用途：构建期依赖，不打进应用运行时。
+
+dsh-plugin-wallpaper-engine 1.5.4（仅作参考/部分代码移植，未打包）
+  仓库：https://github.com/elysia395/dsh-wallpaper-engine
+  许可证：MIT
+  说明：electron/we-web.js 参考其网页壁纸宿主实现（按零依赖 CJS 重写）；
+        该插件本体不随 REKG 分发。如再分发移植代码，请保留其 MIT 声明。
+
+备注：其他未在此目录单列许可文本的 MIT/Apache 组件，其许可与仓库地址
+见 docs/OPEN-SOURCE-REPOS.txt；各子服务 npm 直接/间接依赖的许可证可在
+对应 node_modules 内查阅。若发现清单与实际情况不符，请以各项目上游
+许可证为准。

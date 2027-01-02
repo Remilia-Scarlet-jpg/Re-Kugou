@@ -63,3 +63,9 @@ scripts/_probe_*.mjs
 # ---------- 图标生成中间产物(源图 / 各尺寸 PNG / 预览表;只入库 build/icon.ico 与 icon.png) ----------
 icon-out/
 build/icon-src/
+
+# ---------- GPL-3.0 对应源码(2027-01-02):QQMusicApi 修改版必须入库 ----------
+# 根目录的 bin/ 规则会误伤 qq-api 的入口 bin/www,下面显式放行;
+# 注意该目录内的上游 .gitignore 仍会忽略 data/*(运行期数据,无需入库)。
+!third_party/qq-api-1.1.2-rekg/bin/
+!third_party/qq-api-1.1.2-rekg/bin/**

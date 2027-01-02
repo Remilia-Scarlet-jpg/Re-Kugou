@@ -954,7 +954,7 @@ async function qqExchangeCookie(redirect) {
       },
     });
     const musicUrl = new URL('https://u6.y.qq.com/cgi-bin/musics.fcg');
-    musicUrl.searchParams.set('sign', qqUpstreamSign(payload));
+    musicUrl.searchParams.set('sign', await qqUpstreamSign(payload));
     musicUrl.searchParams.set('format', 'json');
     musicUrl.searchParams.set('data', payload);
     const mr = await httpGetBuffer(musicUrl, { Referer: 'https://y.qq.com/' });
@@ -976,20 +976,57 @@ async function qqExchangeCookie(redirect) {
 }
 
 /**
- * musics.fcg 的 sign:直接复用 qq-api 里那份混淆实现(util/sign.js 导出 __getSecuritySign)。
- * 不自己重写 —— 那是 QQ 音乐的商业签名算法,重写必然对不上。
- * qq-api 不在(用户没装依赖)时返回空串,调用方会走失败分支,不会发出错误请求。
+ * musics.fcg 的 sign:经本机 qq-api 的 /internal/sign 端点取得(2027-01-02 隔离)。
+ * 不自己重写 —— 那是 QQ 音乐的商业签名算法,重写必然对不上;
+ * 也不在主进程 require qq-api 的 util/sign.js —— QQMusicApi 是 GPL-3.0,
+ * 同进程加载会让本程序与 GPL 代码「结合」,合规风险更高(现在只跨 HTTP 调用)。
+ * qq-api 不在/未就绪时返回空串,调用方会走失败分支,不会发出错误请求。
  */
-let qqSignFn = null;
 function qqUpstreamSign(payload) {
-  if (qqSignFn === null) {
+  return new Promise((resolve) => {
+    let u;
     try {
-      qqSignFn = require(path.join(__dirname, 'tools', 'qq-api', 'util', 'sign.js'));
+      u = new URL(`${QQ_API.replace(/\/+$/, '')}/internal/sign`);
     } catch {
-      qqSignFn = false;
+      return resolve('');
     }
-  }
-  return qqSignFn ? qqSignFn(payload) : '';
+    const lib = u.protocol === 'https:' ? https : http;
+    let done = false;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      resolve(typeof v === 'string' ? v : '');
+    };
+    const body = JSON.stringify({ payload: String(payload || '') });
+    const up = lib.request(
+      u,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(body),
+        },
+      },
+      (r) => {
+        const chunks = [];
+        r.on('data', (c) => chunks.push(c));
+        r.on('end', () => {
+          try {
+            const j = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            finish(j && j.result === 0 ? j.sign : '');
+          } catch {
+            finish('');
+          }
+        });
+      }
+    );
+    up.on('error', () => finish(''));
+    up.setTimeout(5000, () => {
+      up.destroy();
+      finish('');
+    });
+    up.end(body);
+  });
 }
 
 // ---------- AI 歌词翻译(可选:配置了 LLM 才工作) ----------

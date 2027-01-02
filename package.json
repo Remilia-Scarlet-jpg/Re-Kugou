@@ -1,7 +1,7 @@
 {
   "name": "star-music",
   "productName": "REKG",
-  "version": "1.2.8",
+  "version": "1.2.9",
   "private": true,
   "description": "RE:KG - 可视化音乐播放器(酷狗/网易云/QQ音乐数据源,仅供学习交流)",
   "author": "vmp",
@@ -9,10 +9,11 @@
   "scripts": {
     "gen:icon": "node scripts/gen_icon.js",
     "stage": "node scripts/stage-app.js",
+    "sync:qq-src": "node scripts/sync-qq-api-source.js",
     "prepare:cloudflared": "node scripts/prepare-cloudflared.js",
     "start:electron": "electron .",
     "electron:debug": "set ELECTRON_DISABLE_SECURITY_WARNINGS=1&& electron . --remote-debugging-port=9229",
-    "dist": "node scripts/stage-app.js && node scripts/prepare-cloudflared.js && electron-builder --win",
+    "dist": "node scripts/sync-qq-api-source.js && node scripts/stage-app.js && node scripts/prepare-cloudflared.js && electron-builder --win",
     "test": "node scripts/cdp_test.js",
     "party:test": "node scripts/party_test.js"
   },
@@ -47,6 +48,20 @@
       {
         "from": "tools/cloudflared",
         "to": "cloudflared",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "licenses",
+        "to": "licenses",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "third_party/qq-api-1.1.2-rekg",
+        "to": "licenses/qq-api-source",
         "filter": [
           "**/*"
         ]
