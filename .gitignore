@@ -69,3 +69,6 @@ build/icon-src/
 # 注意该目录内的上游 .gitignore 仍会忽略 data/*(运行期数据,无需入库)。
 !third_party/qq-api-1.1.2-rekg/bin/
 !third_party/qq-api-1.1.2-rekg/bin/**
+# 1.2.8 合规补发源码快照(2027-01-02)同样需要 bin/www 入库
+!third_party/qq-api-1.1.2-rekg-1.2.8/bin/
+!third_party/qq-api-1.1.2-rekg-1.2.8/bin/**

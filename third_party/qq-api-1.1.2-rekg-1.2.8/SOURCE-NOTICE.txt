@@ -1,0 +1,36 @@
+QQMusicApi 对应源码(REKG 1.2.8 修改版) —— GPL-3.0 合规补发
+========================================================================
+补发日期：2027-01-02
+上游仓库：https://github.com/jsososo/QQMusicApi
+上游版本：1.1.2(本地 HEAD 13b08af,2022-07-09)
+许可证：GNU General Public License v3.0(见本目录 LICENSE)
+
+本目录对应 RE:KG 1.2.8 安装包里内置的 QQMusicApi 服务(发布路径 tools/qq-api/)。
+RE:KG 1.2.8 安装包当时未随附 GPLv3 许可证全文与对应源码,现由项目作者按 GPLv3
+补发:GitHub Release v1.2.8 附件 REKG-1.2.8-QQMusicApi-GPLv3-source.zip,
+以及仓库路径 third_party/qq-api-1.1.2-rekg-1.2.8/(tag v1.2.8-qq-api-source)。
+
+与 1.2.9 版源码的区别:1.2.8 没有 routes/internal.js(该文件是 1.2.9 合规整改时
+新增的内部签名端点);其余文件与 1.2.9 版一致。
+
+本地修改(相对上游 1.1.2)
+------------------------------------------------------------------------
+1. bin/www:server.listen(port, host),HOST 默认 127.0.0.1(上游绑 0.0.0.0);
+   增加 unhandledRejection / uncaughtException 兜底监听。
+2. app.js:路由包装器 safe() 统一捕获 async 异常,回 {result:500} 而不是杀进程。
+3. util/request.js:catch 改为抛出带 isUpstreamError 的上游错误。
+4. 其余文件与上游 1.1.2 一致。
+
+版本说明:1.2.8 的 RE:KG 主程序曾直接 require 本目录 util/sign.js;1.2.9 起改为
+经 HTTP 调用 qq-api 的 /internal/sign(1.2.8 尚无该端点)。此项仅说明版本差异。
+
+重新构建 / 安装
+------------------------------------------------------------------------
+- 主程序与打包脚本请使用 RE:KG 仓库 v1.2.8 tag:
+  https://github.com/Remilia-Scarlet-jpg/Re-Kugou/tree/v1.2.8
+- 在该 tag 源码中,把本目录内容放到 tools/qq-api/(或直接作为 tools/qq-api 使用),
+  执行 npm install --omit=dev(本目录已带 package.json 与 yarn.lock);
+  入口为 node bin/www,PORT=3004 HOST=127.0.0.1。
+- 安装版内置方式见 v1.2.8 的 scripts/stage-app.js:复制到 build/staging/qq-api,
+  由 electron/main.js 以 node bin/www 启动。
+- 修改说明与版权声明保留在本目录各源文件中;GPLv3 全文见本目录 LICENSE。

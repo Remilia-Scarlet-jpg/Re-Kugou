@@ -115,6 +115,13 @@ RE:KG 开源仓库引用说明
       - 主程序隔离：server.js 不再 require('tools/qq-api/util/sign.js')，
         改为跨 HTTP 调用 /internal/sign（本组件仍是独立子进程，按
         聚合方式分发；不对此组件附加额外许可限制）。
+历史版本补发（2027-01-02，针对 1.2.8）：
+      - 1.2.8 安装包当时未带 GPLv3 全文与对应源码，已补发：
+        third_party/qq-api-1.1.2-rekg-1.2.8/（仓库快照，无
+        routes/internal.js，其余同 1.2.9 版）与 GitHub Release v1.2.8
+        附件 REKG-1.2.8-QQMusicApi-GPLv3-source.zip；
+      - 重建说明见该目录 SOURCE-NOTICE.txt（主程序/打包脚本用仓库
+        v1.2.8 tag）。
 
 [4] three.js
 ------------------------------------------------------------------------
@@ -235,6 +242,8 @@ Remilia-Scarlet-jpg）。
      qq-api 的 /internal/sign（仅回环地址可调用）；
    - 之后再改 qq-api：必须重新同步源码并重新打包，保证安装包与
      对应源码一致。
+   - 1.2.8（整改前版本）的对应源码与 GPLv3 已随 Release v1.2.8
+     附件补发，仓库快照在 third_party/qq-api-1.1.2-rekg-1.2.8/。
 2. cloudflared 为 Apache-2.0：保留 NOTICE 与许可证全文
    （licenses/cloudflared-NOTICE.txt、licenses/Apache-2.0.txt，随安装包
    resources/licenses/ 发布）；二进制未修改。
@@ -266,6 +275,8 @@ Remilia-Scarlet-jpg）。
    - licenses/（许可文本）与 THIRD-PARTY-NOTICES.txt
    - third_party/qq-api-1.1.2-rekg/ 与 SOURCE-NOTICE.txt、
      scripts/sync-qq-api-source.js、tools/qq-api/routes/internal.js
+   - third_party/qq-api-1.1.2-rekg-1.2.8/（1.2.8 补发源码快照）与
+     GitHub Release v1.2.8 附件
    - 根 package.json 的 extraResources（licenses 与 qq-api-source 入包）
 2. party/ 为自研零依赖服务（package.json 无第三方依赖），不涉及清单项。
 3. 待确认项：

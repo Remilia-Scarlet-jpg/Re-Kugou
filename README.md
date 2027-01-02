@@ -341,6 +341,9 @@ VMP_CDP_USE_EXISTING=1 node scripts/cdp_test.js
   `licenses/` 随安装包发布（安装版位于 `resources/licenses/`），其中包含 QQMusicApi
   的 GPLv3 全文与对应源码（`licenses/qq-api-source/`，仓库内为 `third_party/qq-api-1.1.2-rekg/`）。
   「仅供学习交流、勿商用」只是本项目作者的用途提醒，不构成对上述第三方组件许可的额外限制。
+- 历史版本 1.2.8 的 QQMusicApi 对应源码与 GPLv3 已补发：见
+  [third_party/qq-api-1.1.2-rekg-1.2.8/](third_party/qq-api-1.1.2-rekg-1.2.8/)
+  与 GitHub Release v1.2.8 附件 `REKG-1.2.8-QQMusicApi-GPLv3-source.zip`。
 
 - 音乐数据与音频来自**酷狗音乐**、**网易云音乐**与**QQ 音乐**，版权归各平台及原作者所有。
 - Wallpaper Engine 场景壁纸只读取本机文件，不上传、不分发，版权归原作者。
