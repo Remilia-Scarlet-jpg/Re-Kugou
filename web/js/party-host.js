@@ -20,7 +20,12 @@ import { isTransOn, needsTranslation, translateLines } from './translate.js';
 const META_THROTTLE_MS = 2000;
 const STATE_TIMEOUT_MS = 6000;
 const RESOLVE_FLUSH_MS = 120;
-const MAX_PLAYLIST_ITEMS = 100;
+// 歌单全量回传:按 WS 128KB 单消息上限分批(每批 canonical 约 300~400B),队列 100 首上限不受影响
+const PLAYLIST_BATCH_ITEMS = 150;
+const RESOLVE_RETRY_MAX = 3;      // 解析搜索失败/空结果时的总尝试次数
+const RESOLVE_RETRY_DELAY = 700;  // 重试间隔基数(递增)
+const PLAYBACK_STUCK_MS = 25000;  // 播放卡在 resolving/loading 超过该时长视为异常
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function songHintId(song) {
   if (!song) return '';
@@ -73,6 +78,10 @@ export class PartyHost {
     this.catalogRefs = new Map();    // 房间导入歌单:短 ref -> 宿主侧歌单描述
     this._catalogSeq = 0;
     this.mirrorToken = null;         // 房主镜像凭据(房间页复用房主成员身份,不占位置)
+    this._stuckSince = 0;            // 播放卡住(resolving/loading)起始时间,用于异常检测
+    this._coverTried = new WeakSet(); // 已尝试补封面的 Song,避免重复请求
+    // 播放状态看门狗:房间在播但本机长时间卡在取链/加载 → 上报 playback.error 让服务端标记失败并接位
+    this._watchTimer = setInterval(() => this._watchPlayback(), 8000);
     // 房主切换「AI 译文」开关时,重发当前曲目歌词(房间页跟随单人版)
     if (typeof window !== 'undefined') {
       window.addEventListener('vkg-trans-changed', () => this._onTransChanged());
@@ -118,6 +127,7 @@ export class PartyHost {
     player.on('statechange', (s) => {
       this._pushPlayback(true);
       this._reportPlayState(s);
+      if (s === 'error') this._reportPlaybackError();
     });
     player.on('durationchange', () => this._pushPlayback(true));
     player.on('timeupdate', () => this._pushPlayback(false));
@@ -332,6 +342,7 @@ export class PartyHost {
     if (cached) {
       this.resolvedSongs.set(item.queueId, cached);
       this._markResolved(item.queueId, true, cached);
+      this._maybeFillCover(item.queueId, cached);
       return;
     }
     const query = `${c.title || ''} ${c.artists || ''}`.trim();
@@ -339,11 +350,18 @@ export class PartyHost {
       this._markResolved(item.queueId, false, null, '缺少曲目信息');
       return;
     }
-    let res = null;
-    try { res = await searchAcrossPlatforms(query); } catch { /* 搜索失败按未找到处理 */ }
-    const cands = (res && res.songs) || [];
+    // 解析失败重试:搜索抛错或空结果时最多再试 RESOLVE_RETRY_MAX-1 次(递增间隔),
+    // 避免上游瞬时抖动把歌直接打成 failed(先生反馈「解析异常不报错无法播放」)
+    let cands = [];
+    for (let attempt = 0; attempt < RESOLVE_RETRY_MAX; attempt += 1) {
+      let res = null;
+      try { res = await searchAcrossPlatforms(query); } catch { res = null; }
+      cands = (res && res.songs) || [];
+      if (cands.length) break;
+      if (attempt < RESOLVE_RETRY_MAX - 1) await sleep(RESOLVE_RETRY_DELAY * (attempt + 1));
+    }
     if (!cands.length) {
-      this._markResolved(item.queueId, false, null, '未找到匹配曲目');
+      this._markResolved(item.queueId, false, null, '未找到匹配曲目（已重试）');
       return;
     }
     const nt = normText(c.title);
@@ -362,11 +380,13 @@ export class PartyHost {
     if (sid) this.songCache.set(key, best);
     this.resolvedSongs.set(item.queueId, best);
     this._markResolved(item.queueId, true, best);
+    this._maybeFillCover(item.queueId, best);
   }
 
   _markResolved(queueId, ok, song, reason) {
+    this._resolving.delete(queueId); // 解析结束(成功/失败)都释放,允许 queue.retry 重新解析
     this._resolveQueue.push(ok
-      ? { queueId, status: 'ready', source: song?.source || 'kugou', songId: songHintId(song) || null }
+      ? { queueId, status: 'ready', source: song?.source || 'kugou', songId: songHintId(song) || null, cover: song?.img || '' }
       : { queueId, status: 'failed', reason: reason || '解析失败' });
     if (this._resolveTimer) return;
     this._resolveTimer = setTimeout(() => {
@@ -374,6 +394,59 @@ export class PartyHost {
       const items = this._resolveQueue.splice(0);
       if (items.length) this._send({ type: 'queue.resolve', items });
     }, RESOLVE_FLUSH_MS);
+  }
+
+  /** 封面补全:解析出的歌可能只有 hash/id 没有封面,按平台补一次并回写队列 canonical.cover */
+  async _fillCover(song) {
+    if (!song || song.img) return song?.img || '';
+    try {
+      if (song.source === 'netease' && song.id != null) {
+        const d = await netease.getNeteaseDetail(song.id);
+        if (d && d.img) { song.img = d.img; return d.img; }
+      } else if (song.source === 'qq') {
+        const mid = song.albumMid || song.albummid || '';
+        if (mid) { song.img = qq.qqCover(mid); return song.img; }
+      } else if (song.hash) {
+        const c = await api.getSongCover(song.hash, song.albumId || song.album_id || '');
+        if (c) { song.img = c; return c; }
+      }
+    } catch { /* 补封面失败不阻塞播放 */ }
+    return '';
+  }
+
+  _maybeFillCover(queueId, song) {
+    if (!song || song.img || this._coverTried.has(song)) return;
+    this._coverTried.add(song);
+    this._fillCover(song).then((img) => {
+      if (!img || !this._roomMode || !this.room) return;
+      // 回写封面到房间队列项(服务端 queue.resolve 支持 cover 字段)
+      this._send({
+        type: 'queue.resolve',
+        items: [{ queueId, status: 'ready', source: song.source || 'kugou', songId: songHintId(song) || null, cover: img }],
+      });
+    }).catch(() => {});
+  }
+
+  /** 本机播放出错(取链失败/解码失败):上报服务端把当前曲标记 failed 并接下一首,避免静默卡住 */
+  _reportPlaybackError() {
+    if (!this._roomMode || this._applyingRoom || !this.room) return;
+    if (!this.you || this.room.hostId !== this.you.id) return;
+    const cur = player.getCurrent();
+    if (!cur || !cur._rqid) return;
+    this._send({ type: 'playback.error', queueId: cur._rqid, reason: '播放失败（音源可能不可用）' });
+  }
+
+  /** 看门狗:房间在播但本机长时间卡在 resolving/loading(无报错)→ 视为异常上报 */
+  _watchPlayback() {
+    if (!this._roomMode || !this.room || !this.room.playing) { this._stuckSince = 0; return; }
+    const cur = player.getCurrent();
+    const busy = player.state === 'resolving' || player.state === 'loading';
+    if (!busy || !cur || cur._rqid !== this.room.currentQueueId) { this._stuckSince = 0; return; }
+    if (!this._stuckSince) { this._stuckSince = Date.now(); return; }
+    if (Date.now() - this._stuckSince > PLAYBACK_STUCK_MS) {
+      this._stuckSince = 0;
+      this._send({ type: 'playback.error', queueId: cur._rqid, reason: '播放超时（音源无响应）' });
+    }
   }
 
   _reportAutoAdvance(song) {
@@ -411,6 +484,11 @@ export class PartyHost {
     this._lastMetaAt = now;
     let cover = song.img || song.cover || '';
     if (cover && !/^https?:\/\//i.test(cover)) cover = '';
+    // 播放页封面:本机当前曲没有封面时异步补一次,补到后立刻重推 playback.update
+    if (!cover && !this._coverTried.has(song)) {
+      this._coverTried.add(song);
+      this._fillCover(song).then((img) => { if (img) this._pushPlayback(true); }).catch(() => {});
+    }
     const duration = Math.round(Number(player.audio.duration) || Number(song.duration) || 0);
     const position = Math.round(Number(player.audio.currentTime) || 0);
     this._send({
@@ -672,22 +750,28 @@ export class PartyHost {
         }
       }
       const items = [];
-      for (const s of songs.slice(0, MAX_PLAYLIST_ITEMS)) {
+      for (const s of songs) { // 全量回传:不再截到 100 首(100 只是队列上限,导入列表应展示完整歌单)
         const canon = toCanonical(s);
         if (!canon.title) continue;
         if (canon.source && canon.songId) this.songCache.set(hintKey(canon.source, canon.songId), s);
         items.push(canon);
       }
-      this._send({
-        type: 'playlist.result',
-        to,
-        requestId,
-        name,
-        total: total || songs.length,
-        truncated: truncated || songs.length > MAX_PLAYLIST_ITEMS,
-        error: '',
-        items,
-      });
+      // 按 WS 单消息上限分批发送,seq 递增、last 标记末批;房间页累积到末批再渲染
+      const batches = Math.max(1, Math.ceil(items.length / PLAYLIST_BATCH_ITEMS));
+      for (let b = 0; b < batches; b += 1) {
+        this._send({
+          type: 'playlist.result',
+          to,
+          requestId,
+          name,
+          total: total || songs.length,
+          truncated,
+          error: '',
+          seq: b,
+          last: b === batches - 1,
+          items: items.slice(b * PLAYLIST_BATCH_ITEMS, (b + 1) * PLAYLIST_BATCH_ITEMS),
+        });
+      }
     } catch (e) {
       failRes(String(e?.message || '歌单解析失败'));
     }

@@ -30,7 +30,7 @@ const DEFAULTS = {
 const MAX_CHAT_HISTORY = 50;
 const MAX_CHAT_LEN = 500;
 const CHAT_MIN_GAP_MS = 250;
-const MAX_WS_MESSAGE = 128 * 1024; // 歌单批量导入结果(≤100 首 canonical)需要更大帧
+const MAX_WS_MESSAGE = 128 * 1024; // 歌单全量分批回传 / 批量导入(单批 canonical)需要更大帧
 const MAX_WS_FRAME = 256 * 1024;
 const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const SOURCES = new Set(['kugou', 'netease', 'qq', 'local']);
@@ -750,6 +750,8 @@ function createPartyService(options = {}) {
         item.source = SOURCES.has(r.source) ? r.source : null;
         item.songId = cleanLine(r.songId, 64) || null;
         item.reason = null;
+        // 封面补全回写:房主解析后异步补到封面,更新队列项供房间页播放画面显示
+        if (typeof r.cover === 'string' && /^https?:\/\//i.test(r.cover)) item.canonical.cover = r.cover.slice(0, 500);
       } else {
         item.reason = cleanLine(r.reason, 120) || '解析失败';
       }
@@ -765,6 +767,47 @@ function createPartyService(options = {}) {
           room.currentQueueId = null;
           room.playing = false;
         }
+      }
+    }
+    room.queueRev += 1;
+    broadcastState(room);
+    return undefined;
+  }
+
+  /** 房主重试解析失败的曲目:failed → pending,房主端 room.state 触发重新解析 */
+  function handleQueueRetry(conn, member, room, msg) {
+    const opId = msg.opId ? String(msg.opId).slice(0, 64) : null;
+    if (room.hostId !== member.id) return queueReject(conn, opId, 'forbidden');
+    const now = Date.now();
+    if (now - member.lastQueueAt < queueCooldownMs) return queueReject(conn, opId, 'rate_limited');
+    const queueId = String(msg.queueId || '');
+    const item = room.queue.find((it) => it.queueId === queueId);
+    if (!item) return queueReject(conn, opId, 'not_found');
+    if (item.status !== 'failed') return queueReject(conn, opId, 'noop');
+    member.lastQueueAt = now;
+    item.status = 'pending';
+    item.reason = null;
+    room.queueRev += 1;
+    broadcastState(room);
+    return undefined;
+  }
+
+  /** 房主上报本机播放出错/超时:把当前曲标记 failed 并顺序接下一首(不绕回),避免静默卡住 */
+  function handlePlaybackError(conn, member, room, msg) {
+    if (room.hostId !== member.id) return fail(conn, 'forbidden', '只有房主可以上报播放错误');
+    const queueId = String(msg.queueId || '');
+    const idx = queueIndex(room, queueId);
+    if (idx < 0) return undefined; // 已被移除/切走,忽略过期上报
+    const item = room.queue[idx];
+    item.status = 'failed';
+    item.reason = cleanLine(msg.reason, 120) || '播放失败';
+    if (room.currentQueueId === queueId) {
+      const nextId = nextPlayableFrom(room, idx, 1);
+      room.currentQueueId = nextId;
+      room.playback = null;
+      if (!nextId) {
+        room.playing = false;
+        room.lyrics = null;
       }
     }
     room.queueRev += 1;
@@ -929,12 +972,14 @@ function createPartyService(options = {}) {
     if (!target) return fail(conn, 'member_not_found', '目标成员不在房间');
     const items = [];
     if (Array.isArray(msg.items)) {
-      for (const raw of msg.items.slice(0, 100)) {
+      // 全量歌单分批回传:单批上限 250(每批 canonical 约 300~400B,仍远低于 128KB 帧上限)
+      for (const raw of msg.items.slice(0, 250)) {
         const c = cleanCanonical(raw);
         if (c) items.push(c);
       }
     }
     const totalRaw = Number(msg.total);
+    const seqRaw = Number(msg.seq);
     deliverToMember(target, {
       type: 'playlist.result',
       requestId: cleanLine(msg.requestId, 64) || null,
@@ -942,6 +987,8 @@ function createPartyService(options = {}) {
       total: Number.isFinite(totalRaw) ? Math.max(0, Math.round(totalRaw)) : items.length,
       truncated: !!msg.truncated,
       error: cleanLine(msg.error, 200),
+      seq: Number.isInteger(seqRaw) && seqRaw >= 0 ? seqRaw : 0,
+      last: msg.last !== false, // 旧房主不带 seq/last → 视为单批完整结果
       items,
     });
     return undefined;
@@ -1070,11 +1117,13 @@ function createPartyService(options = {}) {
     if (msg.type === 'queue.clear') return handleQueueClear(conn, member, room, msg);
     if (msg.type === 'queue.play') return handleQueuePlay(conn, member, room, msg);
     if (msg.type === 'queue.resolve') return handleQueueResolve(conn, member, room, msg);
+    if (msg.type === 'queue.retry') return handleQueueRetry(conn, member, room, msg);
     if (msg.type === 'playback.toggle') return handlePlaybackToggle(conn, member, room, msg);
     if (msg.type === 'playback.next') return handlePlaybackStep(conn, member, room, msg, 1);
     if (msg.type === 'playback.prev') return handlePlaybackStep(conn, member, room, msg, -1);
     if (msg.type === 'playback.report') return handlePlaybackReport(conn, member, room, msg);
     if (msg.type === 'playback.finished') return handlePlaybackFinished(conn, member, room, msg);
+    if (msg.type === 'playback.error') return handlePlaybackError(conn, member, room, msg);
     if (msg.type === 'playback.seek') return handlePlaybackSeek(conn, member, room, msg);
     if (msg.type === 'lyrics.update') return handleLyricsUpdate(conn, member, room, msg);
     if (msg.type === 'signal') return handleSignal(conn, member, room, msg);

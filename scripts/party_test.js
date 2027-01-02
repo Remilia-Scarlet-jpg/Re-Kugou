@@ -591,6 +591,98 @@ async function testQueueFinishAndTop() {
   }
 }
 
+async function testRetryErrorAndBatch() {
+  const port = 3192;
+  const svc = createPartyService({ port, host: '127.0.0.1', maxQueue: 100, queueCooldownMs: 0 });
+  try {
+    await svc.start();
+  } catch (e) {
+    check('重试/播放错误/分批测试:服务启动', false, e.message);
+    return;
+  }
+  const H = makeClient(`ws://127.0.0.1:${port}/ws`);
+  const M = makeClient(`ws://127.0.0.1:${port}/ws`);
+  const orderOf = (m) => m.room.queue.items.map((it) => it.canonical.title).join(',');
+  try {
+    await Promise.all([H.open(), M.open()]);
+    H.send({ type: 'room.create', name: '房主' });
+    const sH = await H.wait((m) => m.type === 'room.state' && m.you, 4000, 'rb create');
+    const code = sH.room.code;
+    M.send({ type: 'room.join', code, name: '听众' });
+    const sM = await M.wait((m) => m.type === 'room.state' && m.you, 4000, 'rb join');
+    await H.wait((m) => m.type === 'room.state' && m.room.members.length === 2, 4000, 'rb join host');
+
+    M.drain();
+    M.send({ type: 'queue.add', opId: 'rb-add', place: 'tail', items: [{ title: 'A' }, { title: 'B' }, { title: 'C' }] });
+    await M.wait((m) => m.type === 'queue.added' && m.opId === 'rb-add', 4000, 'rb add ack');
+    const sAdd = await M.wait((m) => m.type === 'room.state' && m.room.queue.items.length === 3, 4000, 'rb add state');
+    const ids = sAdd.room.queue.items.map((it) => it.queueId);
+
+    // 房主把 A 解析失败 → queue.retry
+    H.drain();
+    H.send({ type: 'queue.resolve', items: [{ queueId: ids[0], status: 'failed', reason: '测试失败' }] });
+    await H.wait((m) => m.type === 'room.state' && m.room.queue.items[0].status === 'failed', 4000, 'rb A failed');
+    M.drain();
+    M.send({ type: 'queue.retry', queueId: ids[0], opId: 'rb-retry-m' });
+    const forbRetry = await M.wait((m) => m.type === 'queue.reject' && m.reason === 'forbidden', 4000, 'rb retry non-host');
+    check('重试:非房主 queue.retry 被拒(forbidden)', forbRetry.reason === 'forbidden');
+    H.drain();
+    H.send({ type: 'queue.retry', queueId: ids[0], opId: 'rb-retry-h' });
+    const sRetry = await H.wait((m) => m.type === 'room.state' && m.room.queue.items[0].status === 'pending', 4000, 'rb retry pending');
+    check('重试:房主 queue.retry 把 failed 重置为 pending', sRetry.room.queue.items[0].status === 'pending' && !sRetry.room.queue.items[0].reason);
+    H.drain();
+    H.send({ type: 'queue.retry', queueId: ids[1], opId: 'rb-retry-noop' });
+    const noopRetry = await H.wait((m) => m.type === 'queue.reject' && m.reason === 'noop', 4000, 'rb retry noop');
+    check('重试:非 failed 曲目 queue.retry 返回 noop', noopRetry.reason === 'noop');
+
+    // playback.error:当前曲 B 播放出错 → 标记 failed 并接下一首 C
+    M.drain();
+    M.send({ type: 'queue.play', queueId: ids[1], opId: 'rb-play-b' });
+    await M.wait((m) => m.type === 'room.state' && m.room.currentQueueId === ids[1], 4000, 'rb play B');
+    H.drain();
+    H.send({ type: 'queue.resolve', items: [{ queueId: ids[1], status: 'ready', source: 'kugou', songId: 'hB' }, { queueId: ids[2], status: 'ready', source: 'kugou', songId: 'hC' }] });
+    await H.wait((m) => m.type === 'room.state' && m.room.queue.items[1].status === 'ready', 4000, 'rb B ready');
+    H.drain();
+    H.send({ type: 'playback.error', queueId: ids[1], reason: '测试播放错误' });
+    const sErr = await H.wait((m) => m.type === 'room.state' && m.room.queue.items[1].status === 'failed', 4000, 'rb playback.error');
+    check('播放错误:当前曲标记 failed 并顺序接下一首(不绕回)',
+      sErr.room.queue.items[1].status === 'failed' && sErr.room.currentQueueId === ids[2] && sErr.room.playback === null);
+    M.drain();
+    M.send({ type: 'playback.error', queueId: ids[2] });
+    const forbErr = await M.wait((m) => m.type === 'error' && m.code === 'forbidden', 4000, 'rb error non-host');
+    check('播放错误:非房主 playback.error 被拒(forbidden)', forbErr.code === 'forbidden');
+
+    // queue.resolve 回写封面
+    H.drain();
+    H.send({ type: 'queue.resolve', items: [{ queueId: ids[2], status: 'ready', source: 'kugou', songId: 'hC', cover: 'https://example.com/c.jpg' }] });
+    const sCover = await H.wait((m) => m.type === 'room.state' && m.room.queue.items[2].canonical.cover === 'https://example.com/c.jpg', 4000, 'rb cover');
+    check('封面:queue.resolve 携带 cover 回写队列项 canonical.cover', sCover.room.queue.items[2].canonical.cover === 'https://example.com/c.jpg');
+
+    // 歌单全量分批回传:seq 递增 / last 标记 / 单批 250 上限
+    M.drain();
+    M.send({ type: 'playlist.request', requestId: 'rb-pl', url: 'https://example.com/playlist' });
+    const plReq = await H.wait((m) => m.type === 'playlist.request' && m.requestId === 'rb-pl', 4000, 'rb playlist request');
+    check('歌单:请求转给房主', plReq.from === sM.you.id);
+    const mk = (n, start) => Array.from({ length: n }, (_, i) => ({ title: `T${start + i}` }));
+    H.send({ type: 'playlist.result', to: sM.you.id, requestId: 'rb-pl', name: '大歌单', total: 304, truncated: false, error: '', seq: 0, last: false, items: mk(2, 0) });
+    H.send({ type: 'playlist.result', to: sM.you.id, requestId: 'rb-pl', name: '大歌单', total: 304, truncated: false, error: '', seq: 1, last: false, items: mk(2, 2) });
+    H.send({ type: 'playlist.result', to: sM.you.id, requestId: 'rb-pl', name: '大歌单', total: 304, truncated: false, error: '', seq: 2, last: true, items: mk(300, 4) });
+    const b0 = await M.wait((m) => m.type === 'playlist.result' && m.seq === 0, 4000, 'rb batch0');
+    const b1 = await M.wait((m) => m.type === 'playlist.result' && m.seq === 1, 4000, 'rb batch1');
+    const b2 = await M.wait((m) => m.type === 'playlist.result' && m.seq === 2, 4000, 'rb batch2');
+    check('歌单分批:seq/last 正确透传', b0.last === false && b1.last === false && b2.last === true);
+    check('歌单分批:末批单批上限 250(300 → 250)', b2.items.length === 250);
+    check('歌单分批:各批曲目累积完整', b0.items.length + b1.items.length + b2.items.length === 254);
+  } catch (e) {
+    check('重试/播放错误/分批测试:执行异常', false, e.message);
+  } finally {
+    H.close();
+    M.close();
+    await sleep(100);
+    try { await svc.stop(); } catch { /* ignore */ }
+  }
+}
+
 async function testStandalone() {
   const port = 3198;
   const entry = path.join(__dirname, '..', 'party', 'server.js');
@@ -621,6 +713,7 @@ async function testStandalone() {
   await testProtocol();
   await testQueueOps();
   await testQueueFinishAndTop();
+  await testRetryErrorAndBatch();
   await testLimits();
   await testM3Features();
   await testStandalone();

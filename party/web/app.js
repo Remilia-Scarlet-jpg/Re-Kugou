@@ -436,6 +436,15 @@
     pendingRequests.clear();
   }
 
+  /** 歌单导入超时计时:全量歌单可能较大,给 60s;每收到一批就重置 */
+  function armImportTimer(rid) {
+    trackRequest(rid, 'playlist', 60000, (id) => {
+      if (importReqId !== id) return;
+      importReqId = null;
+      ui.importStatus.textContent = '加载超时：房主可能不在房间，或歌单太大';
+    });
+  }
+
   // ---------- 消息处理 ----------
   function onMessage(msg) {
     if (!msg || typeof msg.type !== 'string') return;
@@ -520,6 +529,8 @@
     }
     if (msg.type === 'search.result') {
       settleRequest(msg.requestId);
+      // 清空搜索后(searchPending=null)或已发起新搜索时,丢弃迟到的旧结果
+      if (!searchPending || msg.requestId !== searchPending) return;
       searchPending = null;
       searchError = '';
       searchItems = Array.isArray(msg.items) ? msg.items : [];
@@ -551,10 +562,10 @@
       return;
     }
     if (msg.type === 'playlist.result') {
-      settleRequest(msg.requestId);
-      if (!importReqId || msg.requestId !== importReqId) return;
-      importReqId = null;
+      if (!importReqId || msg.requestId !== importReqId) { settleRequest(msg.requestId); return; }
       if (msg.error) {
+        settleRequest(msg.requestId);
+        importReqId = null;
         importItems = [];
         ui.importList.textContent = '';
         ui.importStatus.textContent = `加载失败：${msg.error}`;
@@ -564,17 +575,31 @@
         ui.importConfirm.hidden = true;
         return;
       }
-      importItems = Array.isArray(msg.items) ? msg.items : [];
+      const batch = Array.isArray(msg.items) ? msg.items : [];
+      const seq = Number(msg.seq) || 0;
+      if (seq === 0) importItems = []; // 首批(或旧房主单批)重置累积
+      importItems = importItems.concat(batch);
       importName = msg.name || importName || '';
       importView = 'tracks';
       ui.importCatalog.hidden = true;
       ui.importForm.hidden = true;
       ui.importList.hidden = false;
       ui.importBack.hidden = false;
+      const isLast = msg.last !== false;
+      if (!isLast) {
+        // 还有后续批次:刷新超时计时,显示进度,暂不渲染列表(避免上千行反复重绘)
+        settleRequest(msg.requestId);
+        armImportTimer(msg.requestId);
+        const total = Number(msg.total) || 0;
+        ui.importStatus.textContent = `正在加载「${importName || '歌单'}」… ${importItems.length}${total ? ` / ${total}` : ''} 首`;
+        return;
+      }
+      settleRequest(msg.requestId);
+      importReqId = null;
       const total = Number(msg.total) || importItems.length;
       const free = queueFreeSlots();
       let status = `「${importName || '歌单'}」共 ${total} 首`;
-      if (msg.truncated || total > importItems.length) status += `（房主最多回传前 ${importItems.length} 首）`;
+      if (msg.truncated) status += '（歌单过长，上游仅返回部分）';
       status += ` · 队列还可加入 ${free} 首`;
       ui.importStatus.textContent = status;
       renderImportList();
@@ -725,9 +750,10 @@
       if (item && item.canonical) {
         title = item.canonical.title || '';
         artists = item.canonical.artists || '';
-        cover = item.canonical.cover || '';
       }
-      if (!cover && pb && pb.cover) cover = pb.cover;
+      // 封面优先用房主实时播放元数据(可能刚异步补全),其次队列项 canonical.cover
+      if (pb && pb.cover) cover = pb.cover;
+      else if (item && item.canonical) cover = item.canonical.cover || '';
       if (!title && pb && pb.title) { title = pb.title; artists = pb.artists || ''; }
     }
     const bg = cover ? String(cover).replace(/^http:\/\//i, 'https://') : '';
@@ -947,6 +973,17 @@
       });
       btns.appendChild(top);
       btns.appendChild(bottom);
+      // 解析/播放失败的曲目:房主可一键重试(重新解析)
+      if (it.status === 'failed' && you && room.hostId === you.id) {
+        const retry = el('button', 'q-btn q-retry', '⟳');
+        retry.type = 'button';
+        retry.title = '重试解析这首歌曲';
+        retry.addEventListener('click', (e) => {
+          e.stopPropagation();
+          sendRaw({ type: 'queue.retry', queueId: it.queueId, opId: makeOpId() });
+        });
+        btns.appendChild(retry);
+      }
       btns.appendChild(del);
       row.appendChild(btns);
 
@@ -1063,7 +1100,8 @@
   function doSearch(ev) {
     if (ev) ev.preventDefault();
     const query = ui.partySearchInput.value.trim();
-    if (!query) return;
+    if (!query) { clearSearch(); return; }
+    if (searchPending) settleRequest(searchPending); // 取消上一次未回的搜索
     const requestId = makeRequestId();
     searchPending = requestId;
     searchError = '';
@@ -1076,6 +1114,14 @@
       renderSearchResults();
     });
     sendRaw({ type: 'search.request', requestId, query });
+  }
+
+  /** 清空搜索:取消进行中的请求并隐藏结果(输入框清空 / 点 ✕ 时触发) */
+  function clearSearch() {
+    if (searchPending) { settleRequest(searchPending); searchPending = null; }
+    searchError = '';
+    searchItems = [];
+    renderSearchResults();
   }
 
   // ---------- 歌单导入 ----------
@@ -1216,11 +1262,7 @@
     ui.importStatus.textContent = `正在加载「${importName || '歌单'}」…`;
     importReqId = makeRequestId();
     const rid = importReqId;
-    trackRequest(rid, 'playlist', 30000, (id) => {
-      if (importReqId !== id) return;
-      importReqId = null;
-      ui.importStatus.textContent = '加载超时：房主可能不在房间，或歌单读取较慢';
-    });
+    armImportTimer(rid);
     if (!sendRaw({ type: 'playlist.request', requestId: rid, ref: item.key })) {
       settleRequest(rid);
       importReqId = null;
@@ -1291,11 +1333,7 @@
     ui.importConfirm.hidden = true;
     importReqId = makeRequestId();
     const rid = importReqId;
-    trackRequest(rid, 'playlist', 30000, (id) => {
-      if (importReqId !== id) return;
-      importReqId = null;
-      ui.importStatus.textContent = '解析超时：房主可能不在房间，或歌单太大';
-    });
+    armImportTimer(rid);
     if (!sendRaw({ type: 'playlist.request', requestId: rid, url })) {
       settleRequest(rid);
       importReqId = null;
@@ -1322,8 +1360,12 @@
       toast('请先勾选要导入的歌曲');
       return;
     }
-    if (queueFreeSlots() <= 0) { toast('队列已满（100 首）'); return; }
-    if (selected.length > 100) selected.length = 100;
+    const free = queueFreeSlots();
+    if (free <= 0) { toast('队列已满（100 首）'); return; }
+    if (selected.length > free) {
+      selected.length = free;
+      toast(`队列只剩 ${free} 个空位，已导入勾选的前 ${free} 首`);
+    }
     addImportItems(selected);
   }
 
@@ -1494,6 +1536,13 @@
   });
 
   ui.partySearchForm?.addEventListener('submit', doSearch);
+  // 清空输入(含 type=search 的 ✕ / 退格到空)→ 结果立即消失
+  ui.partySearchInput?.addEventListener('input', () => {
+    if (!ui.partySearchInput.value.trim()) clearSearch();
+  });
+  ui.partySearchInput?.addEventListener('search', () => {
+    if (!ui.partySearchInput.value.trim()) clearSearch();
+  });
   ui.queueFilterInput?.addEventListener('input', () => {
     queueFilter = ui.queueFilterInput.value || '';
     if (room) renderQueue();
