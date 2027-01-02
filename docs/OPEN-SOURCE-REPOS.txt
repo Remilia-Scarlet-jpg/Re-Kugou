@@ -244,9 +244,11 @@ Remilia-Scarlet-jpg）。
    NeteaseCloudMusicApi-MIT.txt、three.js-MIT.txt、webwallgl-MIT.txt、
    Electron-MIT.txt、electron-builder-MIT.txt；dsh-plugin-wallpaper-engine
    未打包，仅代码参考/移植并在 THIRD-PARTY-NOTICES.txt 注明。
-4. 安装版内置 Electron：licenses/Electron-MIT.txt 已随包；Electron
-   发行包内 Chromium/Node 等组件的许可声明仍建议一并保留在安装包
-   （如 LICENSES.chromium.html），该项不属本次 GPL 整改范围。
+4. 安装版内置 Electron：licenses/Electron-MIT.txt 已随包；且
+   electron-builder 会把 Electron 发行包的 LICENSE 与
+   LICENSES.chromium.html 自动放进安装目录根（实测 1.2.9 的
+   win-unpacked 中存在 LICENSE.electron.txt 与 LICENSES.chromium.html），
+   因此 Chromium/Node 等第三方许可声明随安装包一并分发，无需另拷。
 5. 本清单之外的 npm 依赖（各子服务 package.json 的 dependencies）
    同样受各自许可证约束；可在各子目录用 npm ls 生成完整依赖列表。
 

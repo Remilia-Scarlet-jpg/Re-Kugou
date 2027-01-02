@@ -64,7 +64,9 @@ Electron 43.4.0
   许可文本：Electron-MIT.txt
   用途：桌面壳运行时。随 Electron 分发的 Chromium / Node 等组件另有其
         许可文本，应在安装包中保留 Electron 发行包自带的许可声明。
-  随包说明：Electron 发行版自带的 LICENSE 文件位于其运行时目录。
+  随包说明：electron-builder 会把 Electron 发行包自带的 LICENSE 放成
+            安装目录根的 LICENSE.electron.txt，并带入
+            LICENSES.chromium.html（实测 1.2.9 win-unpacked 中存在）。
 
 electron-builder 26.15.3
   仓库：https://github.com/electron-userland/electron-builder
