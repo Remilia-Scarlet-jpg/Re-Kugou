@@ -72,3 +72,14 @@ build/icon-src/
 # 1.2.8 合规补发源码快照(2027-01-02)同样需要 bin/www 入库
 !third_party/qq-api-1.1.2-rekg-1.2.8/bin/
 !third_party/qq-api-1.1.2-rekg-1.2.8/bin/**
+# 1.2.3–1.2.7 逐版本补发源码快照(2027-01-02)
+!third_party/qq-api-1.1.2-rekg-1.2.3/bin/
+!third_party/qq-api-1.1.2-rekg-1.2.3/bin/**
+!third_party/qq-api-1.1.2-rekg-1.2.4/bin/
+!third_party/qq-api-1.1.2-rekg-1.2.4/bin/**
+!third_party/qq-api-1.1.2-rekg-1.2.5/bin/
+!third_party/qq-api-1.1.2-rekg-1.2.5/bin/**
+!third_party/qq-api-1.1.2-rekg-1.2.6/bin/
+!third_party/qq-api-1.1.2-rekg-1.2.6/bin/**
+!third_party/qq-api-1.1.2-rekg-1.2.7/bin/
+!third_party/qq-api-1.1.2-rekg-1.2.7/bin/**

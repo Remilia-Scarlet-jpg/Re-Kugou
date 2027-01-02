@@ -115,13 +115,19 @@ RE:KG 开源仓库引用说明
       - 主程序隔离：server.js 不再 require('tools/qq-api/util/sign.js')，
         改为跨 HTTP 调用 /internal/sign（本组件仍是独立子进程，按
         聚合方式分发；不对此组件附加额外许可限制）。
-历史版本补发（2027-01-02，针对 1.2.8）：
-      - 1.2.8 安装包当时未带 GPLv3 全文与对应源码，已补发：
-        third_party/qq-api-1.1.2-rekg-1.2.8/（仓库快照，无
-        routes/internal.js，其余同 1.2.9 版）与 GitHub Release v1.2.8
-        附件 REKG-1.2.8-QQMusicApi-GPLv3-source.zip；
-      - 重建说明见该目录 SOURCE-NOTICE.txt（主程序/打包脚本用仓库
-        v1.2.8 tag）。
+历史版本补发（2027-01-02）：
+      - 逐版本解包检查：v1.2.2 安装包无 resources/staging/qq-api（故 v1.2.2 及
+        更早版本不在范围）；v1.2.3–v1.2.7 安装包均含，已与 v1.2.8 一起补发；
+      - v1.2.3–v1.2.7：快照 third_party/qq-api-1.1.2-rekg-<版本>/（从各版本
+        安装包 resources/staging/qq-api 原样导出，不含 node_modules；另附
+        LICENSE、yarn.lock、SOURCE-NOTICE.txt），对应各版本 GitHub Release
+        附件 REKG-<版本>-QQMusicApi-GPLv3-source.zip 与 tag v<版本>-qq-api-source；
+        其中 1.2.3/1.2.4 仅改 bin/www，1.2.5–1.2.7 另含 app.js safe() 与
+        util/request.js 抛错；
+      - v1.2.8：快照 third_party/qq-api-1.1.2-rekg-1.2.8/（无 internal.js）
+        与 GitHub Release v1.2.8 附件 REKG-1.2.8-QQMusicApi-GPLv3-source.zip；
+      - 统一索引：third_party/QQ-API-LEGACY-SOURCES.txt；重建说明见各快照
+        目录 SOURCE-NOTICE.txt。
 
 [4] three.js
 ------------------------------------------------------------------------
@@ -242,8 +248,10 @@ Remilia-Scarlet-jpg）。
      qq-api 的 /internal/sign（仅回环地址可调用）；
    - 之后再改 qq-api：必须重新同步源码并重新打包，保证安装包与
      对应源码一致。
-   - 1.2.8（整改前版本）的对应源码与 GPLv3 已随 Release v1.2.8
-     附件补发，仓库快照在 third_party/qq-api-1.1.2-rekg-1.2.8/。
+   - 历史版本 1.2.3–1.2.8（整改前）的对应源码与 GPLv3 已逐版本补发：
+     仓库快照 third_party/qq-api-1.1.2-rekg-1.2.x/ 与各版本 Release 附件
+     REKG-1.2.x-QQMusicApi-GPLv3-source.zip；v1.2.2 及更早安装包不含
+     QQMusicApi。索引见 third_party/QQ-API-LEGACY-SOURCES.txt。
 2. cloudflared 为 Apache-2.0：保留 NOTICE 与许可证全文
    （licenses/cloudflared-NOTICE.txt、licenses/Apache-2.0.txt，随安装包
    resources/licenses/ 发布）；二进制未修改。

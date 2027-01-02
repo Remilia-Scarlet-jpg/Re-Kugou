@@ -1,0 +1,30 @@
+QQMusicApi 对应源码(REKG 1.2.4 修改版) —— GPL-3.0 合规补发
+========================================================================
+补发日期：2027-01-02
+上游仓库：https://github.com/jsososo/QQMusicApi
+上游版本：1.1.2(上游 HEAD 13b08af,2022-07-09)
+许可证：GNU General Public License v3.0(见本目录 LICENSE)
+
+本目录对应 RE:KG 1.2.4 安装包内置的 QQMusicApi 服务(发布路径 resources/staging/qq-api)。
+该版本安装包当时未随附 GPLv3 许可全文与对应源码,现按 GPLv3 补发:
+- GitHub Release v1.2.4 附件 REKG-1.2.4-QQMusicApi-GPLv3-source.zip
+- 仓库快照 third_party/qq-api-1.1.2-rekg-1.2.4/(tag v1.2.4-qq-api-source)
+
+本目录源码自该版本 GitHub Release 安装包原样导出(去掉 node_modules;运行期
+data/ 一并保留),未改写。yarn.lock 取自上游 1.1.2(未改动)。
+
+本地修改(相对上游 1.1.2)
+------------------------------------------------------------------------
+1. bin/www:增加 HOST 支持(server.listen(port, host),默认 127.0.0.1;
+   上游绑 0.0.0.0)。
+2. 其余文件与上游 1.1.2 一致。
+
+重新构建 / 安装
+------------------------------------------------------------------------
+- 主程序与打包脚本请使用 RE:KG 仓库 v1.2.4 tag:
+  https://github.com/Remilia-Scarlet-jpg/Re-Kugou/tree/v1.2.4
+- 将本目录内容作为 tools/qq-api 放入该 tag 源码,执行 npm install --omit=dev;
+  入口为 node bin/www,PORT=3004 HOST=127.0.0.1。
+- 安装版内置方式见 v1.2.4 的 scripts/stage-app.js(复制到 build/staging/qq-api,
+  由 electron/main.js 以 node bin/www 启动)。
+- GPLv3 全文见本目录 LICENSE;上游代码版权归 QQMusicApi 作者。

@@ -1,0 +1,51 @@
+RE:KG 历史版本 QQMusicApi 对应源码补发索引
+========================================================================
+日期：2027-01-02
+补发原因：1.2.3–1.2.8 的安装包内置了 QQMusicApi（GPL-3.0，改编版），但当时
+未随包提供 GPLv3 许可全文与对应源码。现逐版本补发（从各自安装包导出的
+实际分发的源码 + GPLv3 全文 + 修改/重建说明）。
+
+检查结论
+------------------------------------------------------------------------
+- 解包检查 v1.2.2 安装包：不含 resources/staging/qq-api（无 QQMusicApi），
+  故 v1.2.2 及更早版本不在补发范围；v1.2.0/1.2.1 早于 QQ 接入时间。
+- v1.2.3–v1.2.7 安装包均含 resources/staging/qq-api，已逐版本补发。
+- v1.2.8 已补发（2027-01-02，同一天另行完成）。
+- v1.2.9 起源码与许可随安装包（resources/licenses/）与 licenses/ 发布。
+
+补发清单
+------------------------------------------------------------------------
+版本    源码快照目录                          Release 附件                                   仓库 tag
+v1.2.3  third_party/qq-api-1.1.2-rekg-1.2.3   REKG-1.2.3-QQMusicApi-GPLv3-source.zip       v1.2.3-qq-api-source
+v1.2.4  third_party/qq-api-1.1.2-rekg-1.2.4   REKG-1.2.4-QQMusicApi-GPLv3-source.zip       v1.2.4-qq-api-source
+v1.2.5  third_party/qq-api-1.1.2-rekg-1.2.5   REKG-1.2.5-QQMusicApi-GPLv3-source.zip       v1.2.5-qq-api-source
+v1.2.6  third_party/qq-api-1.1.2-rekg-1.2.6   REKG-1.2.6-QQMusicApi-GPLv3-source.zip       v1.2.6-qq-api-source
+v1.2.7  third_party/qq-api-1.1.2-rekg-1.2.7   REKG-1.2.7-QQMusicApi-GPLv3-source.zip       v1.2.7-qq-api-source
+v1.2.8  third_party/qq-api-1.1.2-rekg-1.2.8   REKG-1.2.8-QQMusicApi-GPLv3-source.zip       v1.2.8-qq-api-source
+
+附件位置：https://github.com/Remilia-Scarlet-jpg/Re-Kugou/releases/tag/<版本tag>
+（如 v1.2.5 对应 https://github.com/Remilia-Scarlet-jpg/Re-Kugou/releases/tag/v1.2.5）
+
+版本差异（相对上游 QQMusicApi 1.1.2，上游 HEAD 13b08af）
+------------------------------------------------------------------------
+- 1.2.3、1.2.4：仅 bin/www 修改（增加 HOST 支持，默认 127.0.0.1；上游绑
+  0.0.0.0）。两个版本的 qq-api 源码一致。
+- 1.2.5–1.2.7：三处修改——bin/www（HOST 支持 + unhandledRejection /
+  uncaughtException 兜底）、app.js（safe() 路由包装器统一捕获）、
+  util/request.js（catch 改为抛出带 isUpstreamError 的上游错误）。三个版本的
+  qq-api 源码一致。
+- 1.2.8：qq-api 修改与 1.2.5–1.2.7 一致；快照来自仓库 tools/qq-api 的整改前
+  版本（无 routes/internal.js），比 1.2.3–1.2.7 的安装包导出快照多出上游的
+  README/.gitignore 等文件。
+
+快照口径
+------------------------------------------------------------------------
+- 1.2.3–1.2.7：源码从各自安装包的 resources/staging/qq-api 原样导出（去掉
+  node_modules）；运行期 data/ 一并保留（无 cookie.json，只含默认 JSON 与
+  空统计记录）；另补 LICENSE（GPLv3 全文）与上游 yarn.lock（未改动）。
+- 1.2.8：见该目录 SOURCE-NOTICE.txt。
+- 重建方式：见每个快照目录内的 SOURCE-NOTICE.txt。
+- GPLv3 全文：各快照目录 LICENSE 与仓库 licenses/QQMusicApi-GPL-3.0.txt。
+
+说明：旧安装包不会自动通知已下载的用户；补发通过各版本的 GitHub Release 与
+仓库公开提供。以上是工程合规补发记录，不构成法律意见。
